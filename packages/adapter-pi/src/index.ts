@@ -592,8 +592,8 @@ export function createExtension(opts: AdapterOptions = {}) {
       if (routingScope !== "selected-model" || applyingDecision) return;
       selectedRoutingActive = isSwitchyardAuto(event.model);
       selectedAutoModel = selectedRoutingActive ? event.model : undefined;
-      // OMP prewalk can hand off after the agent has already started. Route
-      // that handoff immediately so the control model is never sent upstream.
+      // Pi only: OMP has no such event. A switch to auto during a run is routed
+      // immediately so the control model is never sent upstream.
       if (selectedRoutingActive && agentRunning && latestEvent && latestContext) {
         await routeTurn(latestEvent, latestContext);
       }

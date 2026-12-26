@@ -5,6 +5,7 @@ import type {
 } from "@vepando/switchyard-core";
 import {
   createOpenRouterDecision,
+  defaultDecisionModel,
   OPENROUTER_JEV_LATEST,
 } from "../src/decisions.js";
 
@@ -219,5 +220,13 @@ describe("OpenRouter Decisions transport", () => {
     await expect(malformed(oneQuestionRequest())).rejects.toThrow(
       "OpenRouter Decisions returned a malformed response",
     );
+  });
+});
+
+describe("defaultDecisionModel", () => {
+  it("uses Jev unless the environment names another model", () => {
+    expect(defaultDecisionModel({})).toBe(OPENROUTER_JEV_LATEST);
+    expect(defaultDecisionModel({ SWITCHYARD_DECISION_MODEL: " " })).toBe(OPENROUTER_JEV_LATEST);
+    expect(defaultDecisionModel({ SWITCHYARD_DECISION_MODEL: "liquid/d1.3" })).toBe("liquid/d1.3");
   });
 });

@@ -179,7 +179,8 @@ async function buildClassifier(backend: ClassifierEvalBackend): Promise<Classifi
     decide,
     fallback: chat,
     escalation: "always",
-    ...(options.live ? {} : { failureCooldownMs: 0 }),
+    // One failure must not turn the next cases into chat results.
+    failureCooldownMs: 0,
   });
 }
 
