@@ -126,6 +126,7 @@ export function mapOpenRouterModel(
   const reasoning = params.includes("reasoning") || params.includes("include_reasoning");
   const outputModalities = raw.architecture?.output_modalities;
   const textOutput = outputModalities ? outputModalities.includes("text") : undefined;
+  const inputModalities = raw.architecture?.input_modalities;
   const capabilityScore = capabilityFrom(raw.benchmarks, anchors);
 
   const inputPer1M = parsePricePerMillion(raw.pricing?.prompt);
@@ -151,6 +152,7 @@ export function mapOpenRouterModel(
       reasoning,
       reasoningEfforts: raw.reasoning?.supported_efforts,
       textOutput,
+      imageInput: inputModalities?.includes("image"),
     },
     maxContextTokens: raw.top_provider?.context_length ?? raw.context_length,
     strengths,
@@ -164,6 +166,7 @@ export function mapOpenRouterModel(
       kind: "api",
       inputPer1M,
       outputPer1M,
+      cacheReadPer1M: parsePricePerMillion(raw.pricing?.input_cache_read),
     },
   };
 }

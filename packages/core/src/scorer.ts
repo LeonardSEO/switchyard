@@ -173,6 +173,13 @@ export function estimateCostUsd(
   if (!inPrice.known || !outPrice.known) {
     return { known: false, reason: "price unknown" };
   }
+  const cacheRead = m.pricing.cacheReadPer1M;
+  if (m.pricing.kind === "api" && task.warmModelId === m.id && cacheRead?.known) {
+    const cached = Math.min(input, task.contextTokens ?? 0);
+    return known(
+      (cached * cacheRead.value + (input - cached) * inPrice.value + output * outPrice.value) / 1_000_000,
+    );
+  }
   return known((input / 1_000_000) * inPrice.value + (output / 1_000_000) * outPrice.value);
 }
 

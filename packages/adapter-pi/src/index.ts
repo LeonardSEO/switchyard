@@ -124,6 +124,9 @@ export interface AdapterOptions
 export const DEFAULT_REUSE_SIMILARITY = 0.6;
 export const DEFAULT_SNAPSHOT_FRESHNESS_MS = 10 * 60 * 1000;
 
+/** Providers keep a prompt cached for about five minutes after its last use. */
+const PROMPT_CACHE_MS = 5 * 60 * 1000;
+
 interface PendingRun {
   runId: string;
   modelId: string;
@@ -148,6 +151,11 @@ export function createExtension(opts: AdapterOptions = {}) {
     let snapshotLoadedAt = 0;
     let availableCache: PiModelLike[] = [];
     let pending: PendingRun | undefined;
+    // How a run stood when the host paused it; it may still continue.
+    let pausedStatus: OutcomeStatus | undefined;
+    let warm: { modelId: string; at: number } | undefined;
+    /** Catalog id per host selector ("provider/id"), from the last route. */
+    let catalogIds = new Map<string, string>();
     let lastRun: PendingRun | undefined;
     let lastMarkedStatus: OutcomeStatus | undefined;
     let selectedRoutingActive = false;
@@ -413,6 +421,16 @@ export function createExtension(opts: AdapterOptions = {}) {
       ctx.ui?.notify?.("switchyard could not route this turn and found no model to run it", "error");
     };
 
+    const finishRun = async (status: OutcomeStatus) => {
+      const run = pending;
+      pending = undefined;
+      pausedStatus = undefined;
+      if (!run) return;
+      lastRun = run;
+      lastMarkedStatus = undefined;
+      await appendOutcome({ ...run, status, at: now() }, opts.outcomeFile ?? outcomesPath());
+    };
+
     const setModel = async (model: PiModelLike): Promise<boolean> => {
       try {
         applyingDecision = true;
@@ -460,12 +478,14 @@ export function createExtension(opts: AdapterOptions = {}) {
 
       availableCache = ctx.modelRegistry?.getAvailable?.() ?? [];
       const routable: ModelCapabilities[] = [];
+      catalogIds = new Map();
       const piModelByModelId = new Map<string, PiModelLike>();
       for (const m of snapshot.models) {
         const found = matchPiModel(m, availableCache);
         if (found) {
           routable.push(m);
           piModelByModelId.set(m.id, found);
+          catalogIds.set(selectorOf(found), m.id);
         }
       }
       if (routable.length === 0) return false;
@@ -476,6 +496,8 @@ export function createExtension(opts: AdapterOptions = {}) {
       const task: TaskSpec = {
         ...(hostContextTokens === undefined ? {} : { contextTokens: hostContextTokens }),
         ...(hostTools?.length ? { requiredTools: hostTools } : {}),
+        ...(event.images?.length ? { requiresImageInput: true } : {}),
+        ...(warm && now() - warm.at < PROMPT_CACHE_MS ? { warmModelId: warm.modelId } : {}),
         ...supplied,
         objective,
         projectContext: projectContext || undefined,
@@ -539,6 +561,8 @@ export function createExtension(opts: AdapterOptions = {}) {
       const target = piModelByModelId.get(decision.modelId);
       if (!target) return false;
 
+      if (pending && pausedStatus) await finishRun(pausedStatus);
+      pausedStatus = undefined;
       pending = {
         runId: randomUUID(),
         modelId: decision.modelId,
@@ -581,8 +605,44 @@ export function createExtension(opts: AdapterOptions = {}) {
       if (event?.reason === "revive") return;
       latestEvent = event;
       latestContext = ctx;
+      // OMP also fires this for a message sent during a run. Switching then would
+      // change models halfway through the work and lose the run's outcome.
+      if (agentRunning && !isSwitchyardAuto(ctx.model)) return;
       await routeTurn(event, ctx);
     });
+
+    // OMP only: a retry moved the run to another model, so its result is not ours to
+    // hold against, or credit to, the one we chose.
+    pi.on("retry_fallback_applied", (event: { to?: string }) => {
+      const to = event?.to ?? "";
+      const model = availableCache.find((m) => matchesSelector(to, m));
+      if (model && standIn) standIn = model;
+      const modelId = model && catalogIds.get(selectorOf(model));
+      pending = pending && modelId ? { ...pending, modelId } : undefined;
+    });
+
+    // A different or rewritten conversation is not in anyone's prompt cache.
+    for (const event of ["session_start", "session_switch", "session_compact"]) {
+      pi.on(event, () => {
+        warm = undefined;
+      });
+    }
+
+    if (routingScope === "selected-model") {
+      // OMP only. A subagent without a model of its own inherits what stands in for
+      // `switchyard/auto` right now; give it the control model so its own task is routed.
+      pi.on("before_subagent_spawn", (event: { patterns?: string[]; modelRole?: string }) => {
+        const patterns = event?.patterns ?? [];
+        const inherits =
+          selectedRoutingActive &&
+          standIn !== undefined &&
+          !event?.modelRole &&
+          patterns.length === 1 &&
+          matchesSelector(patterns[0]!, standIn);
+        if (!inherits) return undefined;
+        return { model: ["switchyard/auto", ...patterns], note: "routed by Switchyard" };
+      });
+    }
 
     pi.on("agent_start", () => {
       agentRunning = true;
@@ -599,22 +659,17 @@ export function createExtension(opts: AdapterOptions = {}) {
       }
     });
 
-    pi.on("agent_end", async (event: { messages?: unknown[] }) => {
+    pi.on("agent_end", async (event: { messages?: unknown[]; willContinue?: boolean }) => {
       agentRunning = false;
-      if (pending) {
-        const run = pending;
-        pending = undefined;
-        lastRun = run;
-        lastMarkedStatus = undefined;
-        await appendOutcome(
-          {
-            ...run,
-            status: judgeRunStatus(event?.messages ?? []),
-            at: now(),
-          },
-          opts.outcomeFile ?? outcomesPath(),
-        );
+      const status = judgeRunStatus(event?.messages ?? []);
+      if (pending) warm = { modelId: pending.modelId, at: now() };
+      // OMP only: a retry or background work resumes this run without another
+      // before_agent_start, so the routed model has to stay.
+      if (event?.willContinue) {
+        pausedStatus = status;
+        return;
       }
+      await finishRun(status);
 
       // Also after a turn we could not route, or routing would stay off.
       if (routingScope === "selected-model" && selectedRoutingActive && selectedAutoModel) {
@@ -626,6 +681,17 @@ export function createExtension(opts: AdapterOptions = {}) {
 
 function sameModel(a: PiModelLike, b: PiModelLike | undefined): boolean {
   return a.provider === b?.provider && a.id === b.id;
+}
+
+function selectorOf(model: PiModelLike): string {
+  return `${model.provider}/${model.id}`;
+}
+
+/** OMP selectors are `provider/id[@upstream][:level]`, and ids can contain `:` too. */
+function matchesSelector(selector: string, model: PiModelLike): boolean {
+  const base = selectorOf(model);
+  if (!selector.startsWith(base)) return false;
+  return /^(@[^:]+)?(:(off|auto|minimal|low|medium|high|xhigh|max))?$/.test(selector.slice(base.length));
 }
 
 function isSwitchyardAuto(model: PiModelLike | undefined): boolean {

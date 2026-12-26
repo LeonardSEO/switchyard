@@ -237,3 +237,14 @@ describe("capability scores relative to the top of the index", () => {
     expect(scores([...catalog(1), ...chatOnly])[2]).toBeCloseTo(0.773);
   });
 });
+
+it("reads image support and the cache price, leaving undeclared support open", () => {
+  const seen = mapOpenRouterModel({
+    id: "a/b",
+    architecture: { input_modalities: ["text"] },
+    pricing: { prompt: "0.000002", completion: "0.00001", input_cache_read: "0.0000001" },
+  });
+  expect(seen.capabilities?.imageInput).toBe(false);
+  expect(seen.pricing.cacheReadPer1M).toMatchObject({ known: true, value: expect.closeTo(0.1) });
+  expect(mapOpenRouterModel({ id: "a/c" }).capabilities?.imageInput).toBeUndefined();
+});

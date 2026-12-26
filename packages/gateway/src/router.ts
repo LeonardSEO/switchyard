@@ -112,6 +112,18 @@ function supportedEffort(model: ModelCapabilities, effort: ReasoningEffort): str
   return accepted.find((e) => EFFORTS.indexOf(e) >= EFFORTS.indexOf(effort)) ?? accepted.at(-1);
 }
 
+/** Whether any message carries an image, which some models reject. */
+export function hasImages(body: ChatRequest): boolean {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  return messages.some(
+    (m) =>
+      Array.isArray(m?.content) &&
+      m.content.some((part) =>
+        ["image_url", "input_image", "image"].includes(String((part as { type?: unknown })?.type)),
+      ),
+  );
+}
+
 /** Names of the tools offered in a request; empty when it offers none. */
 export function requestedTools(body: ChatRequest): string[] {
   if (!Array.isArray(body.tools)) return [];

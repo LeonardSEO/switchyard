@@ -10,6 +10,9 @@ Notable changes to Switchyard are documented here.
 - Score capability relative to the top of the benchmark, so a rescaled benchmark no longer empties a level.
 - Make the OMP marketplace install work. It copied a folder without the built extension; it now installs the published npm package.
 - Follow OMP's current extension contract: stop routing when the user leaves `switchyard/auto`, require tool calling when tools are active, ignore revived subagents, set the effort after the model, and judge only the last run.
+- Keep the routed model when the user steers a running OMP turn, and while OMP pauses a run for a retry or background work. The control model `switchyard/auto` came back too early and could not answer.
+- Credit a run to the model OMP fell back to after an error, and judge a run by its last answer instead of an error the host already retried.
+- Never route a request with images to a model that declares no image input.
 - Match the provider that was priced, never bill subscription work to an API provider, and never leave `switchyard/auto` active on a turn that cannot be routed ([#9](https://github.com/LeonardSEO/switchyard/issues/9)).
 - Run Codex Astra under its real model name, pass the reasoning effort to Codex, treat a failed or empty Codex response as a failure, and read the tightest quota window.
 - Stop aborted runs and account errors from lowering a model's score.
@@ -17,6 +20,8 @@ Notable changes to Switchyard are documented here.
 
 ### Added
 
+- With `selected-model` routing in OMP, a subagent that inherits its model gets a route for its own task. Agents with their own model or role keep it.
+- Count the prompt cache: staying on a recently used model costs its cache price, switching costs the full input price.
 - `decisionModel` / `SWITCHYARD_DECISION_MODEL` to choose another OpenRouter decision model, and `--model` in the classifier evaluation.
 - `SWITCHYARD_ESCALATION` for Pi and OMP, and `SWITCHYARD_PROJECT_CONTEXT`.
 - `npm run check:live`, plus a daily workflow, to check every level against the live catalog.

@@ -659,6 +659,20 @@ describe("audit regressions", () => {
     expect(bodies.map((b) => b.model)).toEqual(["small/context", "no/tools", "mid/flash"]);
   });
 
+  it("sends images only to a model that accepts them", async () => {
+    const blind = {
+      ...model("blind/cheap", 0.001, 0.8),
+      capabilities: { toolCalling: true, imageInput: false },
+    };
+    const { url, bodies } = await recorder();
+    gateway = await createGateway({ models: [blind, pool[1]!], upstreamBaseUrl: url });
+    const text = { type: "text", text: "rename a variable" };
+    const image = { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } };
+    await chat({ messages: [{ role: "user", content: [text] }] });
+    await chat({ messages: [{ role: "user", content: [text, image] }] });
+    expect(bodies.map((b) => b.model)).toEqual(["blind/cheap", "mid/flash"]);
+  });
+
   it("forwards a supported effort and leaves the caller's own choice alone", () => {
     const thinking = {
       ...pool[1]!,

@@ -63,6 +63,8 @@ SWITCHYARD_ROUTING_SCOPE=selected-model omp
 
 Then assign `switchyard/auto` to the worker roles that should be economically
 routed. Planner, reviewer, prewalk, and other pinned roles remain untouched.
+A subagent without a model or role of its own is routed for its own task when the
+main session runs on `switchyard/auto`.
 Do not use `switchyard/auto` as the prewalk target (`prewalk.into`): OMP switches
 models in the middle of a run without telling extensions, so Switchyard cannot
 replace the control model in time.
@@ -125,6 +127,8 @@ The scorer minimizes:
 ```text
 expected cost = token cost + probability of failure x cost of failure
 ```
+
+In Pi and OMP, context that a model used in the last five minutes counts at that model's cache price, so a switch has to earn back the lost prompt cache.
 
 Capability is relative. Scores follow the third-highest result on OpenRouter's published benchmark, so a rescaled benchmark does not empty the harder levels and one outstanding new model does not take every task. `npm run check:live` shows the current choice per level and fails when a level has no model.
 

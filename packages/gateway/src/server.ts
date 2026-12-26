@@ -33,6 +33,7 @@ import {
 import {
   estimateContextTokens,
   extractObjective,
+  hasImages,
   modelList,
   requestedTools,
   requiresApiExecution,
@@ -223,6 +224,7 @@ export async function createGateway(opts: GatewayOptions = {}): Promise<Gateway>
         // not a cheap agent run, and pricing it as one favours the frontier.
         contextTokens: Math.max(DEFAULT_CONTEXT_TOKENS, estimateContextTokens(body)),
         requiredTools: requestedTools(body),
+        requiresImageInput: hasImages(body),
       };
       const routeOptions: RouteOptions = {
         capacity,

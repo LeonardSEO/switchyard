@@ -59,6 +59,7 @@ export interface PiBeforeAgentStartEventLike {
   prompt?: string;
   /** OMP only: "revive" announces a woken subagent and carries no task. */
   reason?: "prompt" | "revive";
+  images?: unknown[];
   /** Pi only; OMP exposes the tools through getActiveTools() instead. */
   systemPromptOptions?: {
     cwd?: string;

@@ -1302,4 +1302,155 @@ describe("OMP host contract", () => {
     expect(judgeRunStatus([...earlier, ...run])).toBe("completed");
     expect(judgeRunStatus([...run, ...earlier])).toBe("aborted");
   });
+
+  const stopped = { messages: [{ role: "user" }, { role: "assistant", stopReason: "stop" }] };
+  const hosted = (id: string, provider = "openrouter") => ({ id, provider });
+
+  it("keeps the routed model when the user steers a running turn", async () => {
+    const { pi, ctx, handlers, calls } = fakePi(registry);
+    const opts = options();
+    createExtension({ ...opts, loadSnapshot: async () => snapshotOf([cheap, sol]) })(pi);
+    await handlers.before_agent_start!({ prompt: "rename a variable" }, ctx);
+    await handlers.agent_start!({}, ctx);
+    await handlers.before_agent_start!(
+      { prompt: "rewrite the whole architecture from scratch across all services" },
+      ctx,
+    );
+    expect(calls.models).toHaveLength(1);
+    await handlers.agent_end!(stopped, ctx);
+    expect(await readOutcomes(opts.outcomeFile)).toMatchObject([{ complexity: "simple" }]);
+  });
+
+  it("keeps a real model active while OMP only pauses the run", async () => {
+    const { pi, ctx, handlers } = fakePi([auto, ...registry]);
+    ctx.model = auto;
+    const opts = options();
+    createExtension({
+      ...opts,
+      loadSnapshot: async () => snapshotOf([cheap]),
+      routingScope: "selected-model",
+    })(pi);
+    await handlers.before_agent_start!({ prompt: "rename a variable" }, ctx);
+    await handlers.agent_start!({}, ctx);
+    await handlers.agent_end!({ ...stopped, willContinue: true }, ctx);
+    expect(ctx.model?.id).toBe(cheap.id);
+    expect(await readOutcomes(opts.outcomeFile)).toEqual([]);
+    await handlers.agent_end!(stopped, ctx);
+    expect(ctx.model).toEqual(auto);
+    expect(await readOutcomes(opts.outcomeFile)).toHaveLength(1);
+  });
+
+  it("records a paused run before a new prompt replaces it", async () => {
+    const { pi, ctx, handlers } = fakePi(registry);
+    const opts = options();
+    createExtension({ ...opts, loadSnapshot: async () => snapshotOf([cheap]) })(pi);
+    for (const prompt of ["rename a variable", "fix the typo in the title"]) {
+      await handlers.before_agent_start!({ prompt }, ctx);
+      await handlers.agent_start!({}, ctx);
+      await handlers.agent_end!({ ...stopped, willContinue: prompt.startsWith("rename") }, ctx);
+    }
+    expect(await readOutcomes(opts.outcomeFile)).toMatchObject([
+      { status: "completed" },
+      { status: "completed" },
+    ]);
+  });
+
+  it("credits the model OMP fell back to, not the one it left", async () => {
+    const backup = { ...cheap, id: "vendor/backup:free", capabilityScore: 0.5 };
+    const run = async (to: string) => {
+      const { pi, ctx, handlers } = fakePi([hosted(cheap.id), hosted(backup.id)]);
+      const opts = options();
+      createExtension({ ...opts, loadSnapshot: async () => snapshotOf([cheap, backup]) })(pi);
+      await handlers.before_agent_start!({ prompt: "rename a variable" }, ctx);
+      const from = ctx.model!.id;
+      await handlers.retry_fallback_applied!({ from: `openrouter/${from}`, to, role: "default" }, ctx);
+      await handlers.agent_end!(
+        {
+          messages: [
+            { role: "user" },
+            { role: "assistant", stopReason: "error", errorMessage: "overloaded" },
+            { role: "assistant", stopReason: "stop" },
+          ],
+        },
+        ctx,
+      );
+      return { from, outcomes: await readOutcomes(opts.outcomeFile) };
+    };
+    const known = await run(`openrouter/${backup.id}:high`);
+    expect(known.from).toBe(cheap.id);
+    expect(known.outcomes).toMatchObject([{ modelId: backup.id, status: "completed" }]);
+    expect((await run("elsewhere/unknown")).outcomes).toEqual([]);
+  });
+
+  it("gives an inheriting subagent its own route and respects a chosen model", async () => {
+    const { pi, ctx, handlers } = fakePi([auto, ...registry]);
+    createExtension({
+      ...options(),
+      loadSnapshot: async () => snapshotOf([cheap]),
+      routingScope: "selected-model",
+    })(pi);
+    const spawn = (patterns: string[], modelRole?: string) =>
+      handlers.before_subagent_spawn!({ agent: "task", patterns, modelRole }, ctx);
+    const inherited = `openrouter/${cheap.id}`;
+
+    ctx.model = hosted(cheap.id);
+    expect(await spawn([inherited])).toBeUndefined();
+
+    ctx.model = auto;
+    await handlers.before_agent_start!({ prompt: "rename a variable" }, ctx);
+    expect(await spawn([inherited])).toMatchObject({ model: ["switchyard/auto", inherited] });
+    expect(await spawn([`${inherited}:high`])).toMatchObject({
+      model: ["switchyard/auto", `${inherited}:high`],
+    });
+    expect(await spawn(["anthropic/claude"])).toBeUndefined();
+    expect(await spawn([inherited], "smol")).toBeUndefined();
+  });
+
+  it("sends a prompt with images only to a model that can see them", async () => {
+    const blind = { ...flash, id: "cheap/blind", pricing: cheap.pricing, capabilities: { imageInput: false } };
+    const sighted = { ...flash, id: "dear/sighted", capabilities: { imageInput: true } };
+    const { pi, ctx, handlers, calls } = fakePi([hosted(blind.id), hosted(sighted.id)]);
+    createExtension({ ...options(), loadSnapshot: async () => snapshotOf([blind, sighted]) })(pi);
+    await handlers.before_agent_start!({ prompt: "rename a variable" }, ctx);
+    await handlers.before_agent_start!({ prompt: "rename a variable", images: [{}] }, ctx);
+    expect(calls.models).toEqual([blind.id, sighted.id]);
+  });
+
+  it("stays on the model that has the context cached, until the cache is gone", async () => {
+    const priced = (id: string, price: number) => ({
+      ...model(id, "vendor", "api", price, 0.7),
+      pricing: {
+        ...model(id, "vendor", "api", price, 0.7).pricing,
+        cacheReadPer1M: { known: true as const, value: price / 20 },
+      },
+    });
+    let first = [priced("vendor/warm", 2)];
+    const both = [priced("vendor/warm", 2), priced("vendor/cold", 1.5)];
+    let clock = 0;
+    const { pi, ctx, handlers } = fakePi(both.map((m) => hosted(m.id)));
+    ctx.getContextUsage = () => ({ tokens: 100_000, contextWindow: 1_000_000, percent: 10 });
+    createExtension({
+      ...options(),
+      snapshotFreshnessMs: 0,
+      now: () => clock,
+      loadSnapshot: async () => snapshotOf(first),
+    })(pi);
+    const turn = async () => {
+      await handlers.before_agent_start!({ prompt: "rename a variable" }, ctx);
+      const id = ctx.model!.id;
+      await handlers.agent_end!(stopped, ctx);
+      return id;
+    };
+    expect(await turn()).toBe("vendor/warm");
+    first = both;
+    expect(await turn()).toBe("vendor/warm");
+    await handlers.session_compact!({}, ctx);
+    expect(await turn()).toBe("vendor/cold");
+
+    first = [both[0]!];
+    expect(await turn()).toBe("vendor/warm");
+    first = both;
+    clock += 6 * 60_000;
+    expect(await turn()).toBe("vendor/cold");
+  });
 });

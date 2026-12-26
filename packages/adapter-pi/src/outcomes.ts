@@ -137,17 +137,16 @@ export function judgeRunStatus(messages: unknown[]): OutcomeStatus {
   if (!Array.isArray(messages) || messages.length === 0) return "failed";
   // OMP passes the whole session, so an old error must not judge this run.
   const lastUser = messages.map((m) => (m as { role?: string })?.role).lastIndexOf("user");
-  let hasAssistantMessage = false;
-  for (const message of messages.slice(lastUser + 1)) {
-    const m = message as { role?: string; stopReason?: string; errorMessage?: string };
-    if (m.role !== "assistant") continue;
-    hasAssistantMessage = true;
-    // Checked first: an aborted request also carries an error message.
-    if (m.stopReason === "aborted") return "aborted";
-    if (m.errorMessage) return "failed";
-    if (m.stopReason === "error" || m.stopReason === "length") {
-      return "failed";
-    }
-  }
-  return hasAssistantMessage ? "completed" : "failed";
+  // Only the last answer counts: the host may have retried an earlier error.
+  const last = messages
+    .slice(lastUser + 1)
+    .map((m) => m as { role?: string; stopReason?: string; errorMessage?: string })
+    .filter((m) => m?.role === "assistant")
+    .at(-1);
+  if (!last) return "failed";
+  // Checked first: an aborted request also carries an error message.
+  if (last.stopReason === "aborted") return "aborted";
+  return last.errorMessage || last.stopReason === "error" || last.stopReason === "length"
+    ? "failed"
+    : "completed";
 }

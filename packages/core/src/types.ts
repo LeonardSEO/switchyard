@@ -61,6 +61,8 @@ export interface Pricing {
   inputPer1M: Known<number>;
   /** USD per 1M output tokens. */
   outputPer1M: Known<number>;
+  /** USD per 1M input tokens the provider still has in its prompt cache. */
+  cacheReadPer1M?: Known<number>;
   /** Amortized marginal price for subscription capacity, USD per 1M tokens. */
   planAmortizedPer1M?: Known<number>;
 }
@@ -117,6 +119,8 @@ export interface ModelCapabilities {
     reasoningEfforts?: string[];
     /** False only when the provider explicitly declares no text output. */
     textOutput?: boolean;
+    /** False only when the provider explicitly declares no image input. */
+    imageInput?: boolean;
   };
   /** Free or rate-limited variant: the price is a known zero, capacity is not. */
   freeTier?: boolean;
@@ -177,7 +181,11 @@ export interface TaskSpec {
   risk?: Risk;
   /** Tokens already in context, when the harness reports them. */
   contextTokens?: number;
+  /** Model whose prompt cache still holds `contextTokens`. */
+  warmModelId?: string;
   requiredTools?: string[];
+  /** The request carries images. */
+  requiresImageInput?: boolean;
   /** 0 or omitted = no ceiling. */
   maxCostUsd?: number;
   /** Models already tried in an interrupted run. */
