@@ -21,11 +21,13 @@ interface Outcome {
   complexity: string;
   effort?: string;
   classifier?: string;
+  runId?: string;
+  status?: string;
   success: boolean;
   at: number;
 }
 
-const outcomes: Outcome[] = readFileSync(path, "utf8")
+const records: Outcome[] = readFileSync(path, "utf8")
   .split("\n")
   .filter(Boolean)
   .map((line) => {
@@ -36,6 +38,13 @@ const outcomes: Outcome[] = readFileSync(path, "utf8")
     }
   })
   .filter((o): o is Outcome => !!o);
+
+// A later mark on the same run replaces it. "ok" means not known to have failed.
+const runs = new Map(records.map((o, i) => [o.runId ?? `legacy:${i}`, o]));
+const outcomes = [...runs.values()].map((o) => ({
+  ...o,
+  success: o.status ? o.status !== "failed" : o.success,
+}));
 
 if (outcomes.length === 0) {
   console.log("outcome log is empty");

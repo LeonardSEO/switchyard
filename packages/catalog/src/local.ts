@@ -28,12 +28,16 @@ export class OpenAICompatibleSource implements ModelSource {
     try {
       const headers: Record<string, string> = { accept: "application/json" };
       if (this.opts.apiKey) headers.authorization = `Bearer ${this.opts.apiKey}`;
-      const res = await this.fetchFn(`${this.opts.baseUrl.replace(/\/$/, "")}/models`, { headers });
+      const res = await this.fetchFn(`${this.opts.baseUrl.replace(/\/$/, "")}/models`, {
+        headers,
+        signal: AbortSignal.timeout(2_000),
+      });
       if (!res.ok) throw new Error(`${this.opts.id} ${res.status}`);
       const body = (await res.json()) as { data?: Array<{ id: string }> };
       const models: ModelCapabilities[] = (body.data ?? []).map((m) => ({
         id: `${this.opts.id}/${m.id}`,
         provider: this.opts.id,
+        executionProvider: this.opts.id,
         displayName: m.id,
         tier: "unknown",
         maxContextTokens: undefined,

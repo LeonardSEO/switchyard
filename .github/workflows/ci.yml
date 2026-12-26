@@ -8,6 +8,10 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22, 24]
     permissions:
       contents: read
     steps:
@@ -15,7 +19,7 @@ jobs:
 
       - uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
 
       - name: Install
         # --ignore-scripts: workspace prepare scripts build each package, and
@@ -29,5 +33,10 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Smoke test the built package
+        run: npm run smoke
+
       - name: Test
+        # Vitest 5 needs Node 22; the smoke test covers Node 20.
+        if: matrix.node != 20
         run: npx vitest run

@@ -101,24 +101,44 @@ export interface PiProviderConfigLike {
  * registry stores them under provider "openrouter" with the same id. Codex
  * roster entries ("codex-sol") have to be matched by name, since the Codex CLI
  * names them differently again.
+ *
+ * The same id can exist under several providers with different prices and
+ * credentials, so the provider that Switchyard scored wins. Another provider is
+ * used only when it is the single match, and never for subscription capacity:
+ * that would bill work we priced as already paid for.
  */
 export function matchPiModel(model: ModelCapabilities, available: PiModelLike[]): PiModelLike | undefined {
-  const exact = available.find((p) => p.id === model.id);
-  if (exact) return exact;
+  const intended = available.filter((p) => p.provider === model.executionProvider);
+  const match = matchWithin(model, intended);
+  if (match || (model.executionProvider && model.pricing.kind === "subscription")) return match;
+  return matchWithin(model, available);
+}
 
-  const bySuffix = available.find(
+function matchWithin(model: ModelCapabilities, available: PiModelLike[]): PiModelLike | undefined {
+  const exact = available.filter((p) => p.id === model.id);
+  if (exact.length > 0) return onlyProvider(exact);
+
+  const bySuffix = available.filter(
     (p) => p.id.endsWith(`/${model.id}`) || model.id.endsWith(`/${p.id}`),
   );
-  if (bySuffix) return bySuffix;
+  if (bySuffix.length > 0) return onlyProvider(bySuffix);
 
   const token = normalise(model.displayName ?? model.id.split("/").pop() ?? model.id);
   if (!token) return undefined;
-  return available.find((p) => {
-    const name = normalise(p.name ?? p.id);
-    if (name === token) return true;
-    if (model.provider !== "codex-subscription") return false;
-    return tokens(p.name ?? p.id).includes(token);
-  });
+  return onlyProvider(
+    available.filter((p) => {
+      const name = normalise(p.name ?? p.id);
+      if (name === token) return true;
+      if (model.provider !== "codex-subscription") return false;
+      return tokens(p.name ?? p.id).includes(token);
+    }),
+  );
+}
+
+/** Ambiguous across providers means no match; within one, the newest version. */
+function onlyProvider(matches: PiModelLike[]): PiModelLike | undefined {
+  if (new Set(matches.map((p) => p.provider)).size !== 1) return undefined;
+  return [...matches].sort((a, b) => b.id.localeCompare(a.id, "en", { numeric: true }))[0];
 }
 
 function normalise(value: string): string {

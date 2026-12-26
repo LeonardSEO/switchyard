@@ -1,4 +1,5 @@
-import type { Classification } from "@vepando/switchyard-core";
+import { createHash } from "node:crypto";
+import { ClassificationCache, type Classification, type TaskSpec } from "@vepando/switchyard-core";
 
 /**
  * Small JSON stores under ~/.switchyard. Classification is on the critical path
@@ -28,6 +29,23 @@ async function writeJson(path: string, value: unknown): Promise<void> {
   }
 }
 
+let updates: Promise<unknown> = Promise.resolve();
+
+/** Read-modify-write, one at a time, so back-to-back updates do not drop each other. */
+function updateRecord(
+  path: string,
+  change: (all: Record<string, number>) => void,
+): Promise<Record<string, number>> {
+  const next = updates.then(async () => {
+    const all = await readJson<Record<string, number>>(path, {});
+    change(all);
+    await writeJson(path, all);
+    return all;
+  });
+  updates = next.catch(() => undefined);
+  return next;
+}
+
 export const paths = (home = process.env.HOME ?? ".") => ({
   cache: `${home}/.switchyard/classifier-cache.json`,
   latency: `${home}/.switchyard/classifier-latency.json`,
@@ -52,15 +70,23 @@ export async function recordFailure(
   modelId: string,
   path = paths().failures,
 ): Promise<Record<string, number>> {
-  const all = await readJson<Record<string, number>>(path, {});
-  all[modelId] = Date.now();
-  await writeJson(path, all);
-  return all;
+  return updateRecord(path, (all) => {
+    all[modelId] = Date.now();
+  });
 }
 
-/** Classification cache keyed by (prompt version, kind, normalised objective). */
+/** Disk key for a task. Hashed, because the plain key contains the user's prompt. */
+export function diskCacheKey(task: TaskSpec): string {
+  return createHash("sha256").update(ClassificationCache.key(task)).digest("hex");
+}
+
+/** Loads the cache and erases entries from versions that stored prompts as keys. */
 export async function loadCache(path = paths().cache): Promise<Record<string, Classification>> {
-  return readJson<Record<string, Classification>>(path, {});
+  const all = Object.entries(await readJson<Record<string, Classification>>(path, {}));
+  const hashed = all.filter(([key]) => /^[0-9a-f]{64}$/.test(key));
+  const cache = Object.fromEntries(hashed);
+  if (hashed.length < all.length) await saveCache(cache, path);
+  return cache;
 }
 
 export async function saveCache(
@@ -90,9 +116,8 @@ export async function recordLatency(
   latencyMs: number,
   path = paths().latency,
 ): Promise<Record<string, number>> {
-  const all = await loadLatencies(path);
-  const previous = all[modelId];
-  all[modelId] = previous === undefined ? latencyMs : previous * 0.7 + latencyMs * 0.3;
-  await writeJson(path, all);
-  return all;
+  return updateRecord(path, (all) => {
+    const previous = all[modelId];
+    all[modelId] = previous === undefined ? latencyMs : previous * 0.7 + latencyMs * 0.3;
+  });
 }

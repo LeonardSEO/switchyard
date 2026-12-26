@@ -162,3 +162,41 @@ describe("openrouter source", () => {
     expect(first.tier).toBe("large");
   });
 });
+
+describe("audit regressions", () => {
+  const scored = (indexes: Record<string, number | null>) =>
+    mapOpenRouterModel({ id: "a/b", benchmarks: { artificial_analysis: indexes } });
+
+  it("treats a null benchmark as unmeasured, never as a score of zero", () => {
+    const m = scored({ coding_index: null, coding_agent_index: null, engineering_index: null });
+    expect(m.capabilityScore).toBeUndefined();
+    expect(m.tier).toBe("unknown");
+  });
+
+  it("scales the replacement indexes onto the calibrated range", () => {
+    expect(scored({ coding_index: null, coding_agent_index: 60 }).capabilityScore).toBeCloseTo(0.8);
+    expect(scored({ coding_index: null, engineering_index: 70 }).capabilityScore).toBeCloseTo(0.8);
+  });
+
+  it("returns a downloaded catalog even when the cache cannot be written", async () => {
+    const cache = memoryCache();
+    cache.write = async () => {
+      throw new Error("disk full");
+    };
+    const src = new OpenRouterSource({
+      fetchFn: vi.fn(async () => response(200, { data: [rawModel] })) as never,
+      cache,
+    });
+    expect((await src.list()).models).toHaveLength(1);
+  });
+
+  it("does not replace a good cache with an empty catalog", async () => {
+    const cache = memoryCache({ fetchedAt: 0, models: [rawModel] });
+    const src = new OpenRouterSource({
+      fetchFn: vi.fn(async () => response(200, { data: [] })) as never,
+      cache,
+    });
+    expect((await src.list()).models).toHaveLength(1);
+    expect(cache.value?.models).toHaveLength(1);
+  });
+});

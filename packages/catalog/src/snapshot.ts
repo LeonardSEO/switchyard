@@ -40,11 +40,8 @@ export async function buildSnapshot(opts: SnapshotOptions = {}): Promise<Snapsho
     ...endpoints.map((e) => new OpenAICompatibleSource(e)),
   ];
 
-  const apiModels: ModelCapabilities[] = [];
-  for (const s of apiSources) {
-    const r = await s.list(opts.force ?? false);
-    apiModels.push(...r.models);
-  }
+  const results = await Promise.all(apiSources.map((s) => s.list(opts.force ?? false)));
+  const apiModels = results.flatMap((r) => r.models);
 
   const { models: roster, source: codexRoster } = await loadCodexModels();
   const { specs, matches } = resolveRoster(roster, apiModels);
@@ -63,12 +60,16 @@ export async function buildSnapshot(opts: SnapshotOptions = {}): Promise<Snapsho
   }
 
   const env = await detectCodexEnvironment();
-  const codexOpts: CodexSourceOptions = { usage: usage.usage, unavailableIds };
+  const codexOpts: CodexSourceOptions = {
+    usage: usage.usage,
+    limitReached: usage.limitReached,
+    unavailableIds,
+  };
   const catalog = new Catalog(
-    apiSources,
+    results.map((r) => ({ id: r.source, list: async () => r })),
     new CodexSubscriptionSource(specs, env, codexOpts),
   );
-  const snap = await catalog.refresh(opts.force ?? false);
+  const snap = await catalog.refresh();
 
   return {
     models: snap.models,

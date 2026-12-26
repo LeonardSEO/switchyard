@@ -27,7 +27,7 @@ export interface OpenRouterDecisionOptions extends ResolvedOpenRouterAuth {
 export function createOpenRouterDecision(
   options: OpenRouterDecisionOptions = {},
 ): DecisionFn {
-  const timeoutMs = options.timeoutMs ?? 20_000;
+  const timeoutMs = options.timeoutMs ?? 10_000;
 
   return async (request): Promise<DecisionResponse> => {
     const resolved = (await options.resolveAuth?.()) ?? {};

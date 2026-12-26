@@ -1,4 +1,4 @@
-import type { CapacityState, ModelCapabilities } from "@vepando/switchyard-core";
+import type { ModelCapabilities, ReasoningEffort } from "@vepando/switchyard-core";
 
 /**
  * Execute a chat request on a Codex subscription.
@@ -22,6 +22,8 @@ export interface CodexExecOptions {
   endpoint?: string;
   fetchFn?: typeof fetch;
   readAuth?: (path: string) => Promise<CodexAuth>;
+  signal?: AbortSignal;
+  effort?: ReasoningEffort;
 }
 
 export interface CodexResult {
@@ -32,6 +34,8 @@ export interface CodexResult {
 export interface CodexChatRequest {
   messages?: Array<{ role?: string; content?: unknown }>;
   max_tokens?: number;
+  /** An effort the caller chose itself; wins over the routed one. */
+  reasoning_effort?: unknown;
 }
 
 const DEFAULT_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses";
@@ -54,10 +58,9 @@ export async function readCodexAuth(path = defaultAuthPath()): Promise<CodexAuth
 
 /** Map our roster ids (codex-sol) onto the backend's ids (gpt-5.6-sol). */
 export function codexModelId(model: ModelCapabilities): string {
-  const fromCatalog = (model as { codexId?: string }).codexId;
-  if (fromCatalog) return fromCatalog;
+  if (model.executionId) return model.executionId;
   const id = model.id.startsWith("codex-") ? model.id.slice("codex-".length) : model.id;
-  return `gpt-5.6-${id}`;
+  return id === "astra" ? "gpt-6-astra" : `gpt-5.6-${id}`; // There is no 5.6 Astra.
 }
 
 export async function executeCodex(
@@ -76,9 +79,11 @@ export async function executeCodexRequest(
   const auth = await (opts.readAuth ?? readCodexAuth)(opts.authPath ?? defaultAuthPath());
   if (!auth.accessToken) throw new Error("no codex login");
 
+  const effort = codexEffort(request.reasoning_effort ?? opts.effort);
   const fetchFn = opts.fetchFn ?? globalThis.fetch.bind(globalThis);
   const res = await fetchFn(opts.endpoint ?? DEFAULT_ENDPOINT, {
     method: "POST",
+    signal: opts.signal,
     headers: {
       "content-type": "application/json",
       authorization: `Bearer ${auth.accessToken}`,
@@ -89,6 +94,7 @@ export async function executeCodexRequest(
       instructions: toCodexInstructions(request.messages ?? []),
       input: toCodexInput(request.messages ?? []),
       ...(request.max_tokens === undefined ? {} : { max_output_tokens: request.max_tokens }),
+      ...(effort ? { reasoning: { effort } } : {}),
       stream: true,
       store: false,
     }),
@@ -97,7 +103,15 @@ export async function executeCodexRequest(
     const detail = await res.text().catch(() => "");
     throw new Error(`codex backend ${res.status}: ${detail.slice(0, 120)}`);
   }
-  return { text: await collectText(res.body), model: codexModelId(model) };
+  const text = await collectText(res.body);
+  if (!text) throw new Error("codex backend returned no text");
+  return { text, model: codexModelId(model) };
+}
+
+/** Codex models accept low to max; the lightest routed effort has no equivalent. */
+function codexEffort(effort: unknown): string | undefined {
+  if (effort === "minimal") return "low";
+  return ["low", "medium", "high", "xhigh", "max"].find((e) => e === effort);
 }
 
 function toCodexInstructions(messages: Array<{ role?: string; content?: unknown }>): string | undefined {
@@ -107,6 +121,13 @@ function toCodexInstructions(messages: Array<{ role?: string; content?: unknown 
     .filter(Boolean)
     .join("\n\n");
   return instructions || undefined;
+}
+
+interface CodexEvent {
+  type?: string;
+  delta?: string;
+  message?: string;
+  response?: { error?: { message?: string } | null };
 }
 
 /** Aggregate an SSE stream into plain text. */
@@ -128,12 +149,17 @@ export async function collectText(
       if (!line.startsWith("data:")) continue;
       const payload = line.slice(5).trim();
       if (!payload || payload === "[DONE]") continue;
+      let event: CodexEvent;
       try {
-        const event = JSON.parse(payload) as { type?: string; delta?: string };
-        if (event.type === "response.output_text.delta" && event.delta) text += event.delta;
+        event = JSON.parse(payload) as CodexEvent;
       } catch {
-        /* ignore partial frames */
+        continue; // Not a JSON frame.
       }
+      if (event.type === "response.failed" || event.type === "error") {
+        const message = event.response?.error?.message ?? event.message ?? "unknown error";
+        throw new Error(`codex response failed: ${message.slice(0, 120)}`);
+      }
+      if (event.type === "response.output_text.delta" && event.delta) text += event.delta;
     }
   }
   return text;

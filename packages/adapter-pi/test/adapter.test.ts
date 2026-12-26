@@ -21,6 +21,7 @@ import {
   signalsFromOutcomes,
 } from "../src/index";
 import { createPiCompletion } from "../src/completion";
+import { diskCacheKey, loadCache } from "../src/store";
 import type { PiApiLike, PiContextLike, PiModelLike } from "../src/pi";
 
 const model = (
@@ -1096,5 +1097,125 @@ describe("task similarity", () => {
       globalThis.fetch = originalFetch;
     }
     expect(calls).toBe(2);
+  });
+});
+
+describe("audit regressions", () => {
+  const auto = { id: "auto", provider: "switchyard", name: "Switchyard Auto" };
+  const local = () => ({
+    escalation: "never" as const,
+    outcomeFile: tempFile(),
+    cacheFile: tempFile(),
+    latencyFile: tempFile(),
+    failureFile: tempFile(),
+  });
+
+  describe("provider matching", () => {
+    const routed = { ...flash, executionProvider: "openrouter" };
+    const viaOpenRouter = { id: flash.id, provider: "openrouter" };
+    const viaOther = { id: flash.id, provider: "other-host" };
+
+    it("picks the provider that was scored, whatever the registry order", () => {
+      expect(matchPiModel(routed, [viaOther, viaOpenRouter])).toBe(viaOpenRouter);
+      expect(matchPiModel(routed, [viaOpenRouter, viaOther])).toBe(viaOpenRouter);
+    });
+
+    it("refuses to guess between providers but accepts a single alternative", () => {
+      const third = { id: flash.id, provider: "third-host" };
+      expect(matchPiModel(routed, [viaOther, third])).toBeUndefined();
+      expect(matchPiModel(routed, [viaOther])).toBe(viaOther);
+    });
+
+    it("never bills subscription work to an API provider", () => {
+      const codex = { ...sol, executionProvider: "openai-codex" };
+      const paid = { id: "openai/gpt-6.2-sol", provider: "openrouter", name: "Sol" };
+      const older = { id: "gpt-5.6-sol", provider: "openai-codex", name: "GPT-5.6 Sol" };
+      const newer = { id: "gpt-6.2-sol", provider: "openai-codex", name: "GPT-6.2 Sol" };
+      expect(matchPiModel(codex, [paid])).toBeUndefined();
+      expect(matchPiModel(codex, [paid, older, newer])).toBe(newer);
+    });
+  });
+
+  it("does not hold a user's abort against the model", () => {
+    const status = judgeRunStatus([
+      { role: "assistant", stopReason: "aborted", errorMessage: "Request was aborted" },
+    ]);
+    expect(status).toBe("aborted");
+    expect(
+      signalsFromOutcomes([{ modelId: "m", kind: "debug", complexity: "simple", status, at: 1 }]),
+    ).toEqual({});
+  });
+
+  it("never leaves the control model active on a turn it cannot route", async () => {
+    const { pi, ctx, handlers, calls } = fakePi([auto, { id: cheap.id, provider: "openrouter" }]);
+    ctx.model = auto;
+    createExtension({
+      loadSnapshot: async () => snapshotOf([cheap]),
+      routingScope: "selected-model",
+      ...local(),
+    })(pi);
+
+    await handlers.before_agent_start!({ prompt: "ok" }, ctx);
+    expect(ctx.model?.id).toBe(cheap.id);
+    expect(calls.notify).toContain("could not route");
+    await handlers.agent_end!({ messages: [] }, ctx);
+    expect(ctx.model).toEqual(auto);
+  });
+
+  it("honours SWITCHYARD_ESCALATION=never without any options", async () => {
+    vi.stubEnv("SWITCHYARD_ESCALATION", "never");
+    const fetchFn = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchFn);
+    try {
+      const { pi, ctx, handlers, calls } = fakePi([{ id: cheap.id, provider: "openrouter" }]);
+      createExtension({
+        ...local(),
+        escalation: undefined,
+        loadSnapshot: async () => snapshotOf([cheap]),
+      })(pi);
+      await handlers.before_agent_start!({ prompt: "rename a variable" }, ctx);
+      expect(calls.model).toBe(cheap.id);
+      expect(fetchFn).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("blames a model for a server error but not for a rejected key", async () => {
+    const run = async (status: number) => {
+      const options = local();
+      const { ctx } = fakeCtxWithAuth({ apiKey: "k", baseUrl: "https://example.test/v1" });
+      const pool = [classifierModel("cheap/classifier", 0.01, 0.55), classifierModel("b/c", 0.02, 0.6)];
+      ctx.modelRegistry.getAvailable = () =>
+        pool.map((entry) => ({ id: entry.id, provider: "openrouter" }));
+      const { pi, handlers } = fakePi([]);
+      vi.stubGlobal("fetch", async () => new Response("", { status }));
+      try {
+        createExtension({
+          ...options,
+          escalation: "always",
+          loadSnapshot: async () => snapshotOf(pool),
+        })(pi);
+        await handlers.before_agent_start!({ prompt: "Implement the retry policy" }, ctx);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      } finally {
+        vi.unstubAllGlobals();
+      }
+      return existsSync(options.failureFile)
+        ? Object.keys(JSON.parse(readFileSync(options.failureFile, "utf8"))).sort()
+        : [];
+    };
+    expect(await run(401)).toEqual([]);
+    expect(await run(500)).toEqual(["b/c", "cheap/classifier"]);
+  });
+
+  it("keeps prompts out of the classification cache file", async () => {
+    const file = tempFile();
+    const answer = { kind: "debug", complexity: "simple", confidence: 1, source: "model" };
+    const key = diskCacheKey({ objective: "secret project" });
+    writeFileSync(file, JSON.stringify({ "v1|none||secret project": answer, [key]: answer }));
+    expect(Object.keys(await loadCache(file))).toEqual([key]);
+    expect(readFileSync(file, "utf8")).not.toContain("secret");
   });
 });

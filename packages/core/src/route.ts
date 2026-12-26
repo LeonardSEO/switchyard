@@ -277,6 +277,7 @@ if (
   const admissionRequired =
     top !== null &&
     (complexity === "complex" ||
+      complexity === "frontier" ||
       task.risk === "high" ||
       margin < (opts.admissionMargin ?? 0.08));
 

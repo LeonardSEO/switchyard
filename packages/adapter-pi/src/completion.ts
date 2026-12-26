@@ -30,6 +30,17 @@ export interface CompletionOptions {
   attribution?: Attribution;
 }
 
+export class ClassifierHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`classifier call failed: ${status}`);
+  }
+
+  /** Bad key, no credit or rate limit: true of the account, not of this model. */
+  get isAccountProblem(): boolean {
+    return [401, 402, 403, 429].includes(this.status);
+  }
+}
+
 export async function resolvePiOpenRouterAuth(
   ctx: PiContextLike,
   providerId = "openrouter",
@@ -93,7 +104,7 @@ export function createPiCompletion(
       });
       if (!res.ok) {
         await debug(`classifier response: status=${res.status}`);
-        throw new Error(`classifier call failed: ${res.status}`);
+        throw new ClassifierHttpError(res.status);
       }
       const body = (await res.json()) as {
         choices?: Array<{ message?: { content?: string } }>;

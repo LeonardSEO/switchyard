@@ -1,4 +1,4 @@
-import type { ModelCapabilities } from "@vepando/switchyard-core";
+import type { ModelCapabilities, ReasoningEffort } from "@vepando/switchyard-core";
 
 /**
  * Request routing for the OpenAI-compatible gateway.
@@ -79,18 +79,58 @@ export function flattenContent(content: unknown): string {
 }
 
 /**
- * Rewrite an incoming request to target the routed model. Everything else —
- * tools, schema, message history — is the caller's and passes through untouched.
+ * Rewrite an incoming request to target the routed model and effort. Everything
+ * else — tools, schema, message history — is the caller's and passes through
+ * untouched, including a reasoning setting the caller chose itself.
  */
 export function rewriteRequest(
   body: ChatRequest,
   routed: ModelCapabilities,
+  effort?: ReasoningEffort,
 ): { body: ChatRequest; objective: string } {
   const objective = extractObjective(body.messages);
+  const supported = effort && supportedEffort(routed, effort);
+  const callerDecides = ["reasoning", "reasoning_effort", "include_reasoning"].some((f) => f in body);
   return {
-    body: { ...body, model: routed.id },
+    body: {
+      ...body,
+      model: routed.id,
+      ...(supported && !callerDecides ? { reasoning: { effort: supported } } : {}),
+    },
     objective,
   };
+}
+
+const EFFORTS: ReasoningEffort[] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** The routed effort, or the nearest one the model accepts (stronger wins). */
+function supportedEffort(model: ModelCapabilities, effort: ReasoningEffort): string | undefined {
+  if (!model.capabilities?.reasoning || effort === "off") return undefined;
+  const declared = model.capabilities.reasoningEfforts;
+  if (!declared?.length) return effort;
+  const accepted = EFFORTS.filter((e) => declared.includes(e));
+  return accepted.find((e) => EFFORTS.indexOf(e) >= EFFORTS.indexOf(effort)) ?? accepted.at(-1);
+}
+
+/** Names of the tools offered in a request; empty when it offers none. */
+export function requestedTools(body: ChatRequest): string[] {
+  if (!Array.isArray(body.tools)) return [];
+  return body.tools.map((t) => String((t as { function?: { name?: unknown } })?.function?.name ?? "tool"));
+}
+
+/**
+ * Rough size of the whole request. Code tokenises denser than prose, so three
+ * characters per token errs towards a context window that fits. Image data is
+ * left out: it is not billed or counted by its base64 length.
+ */
+export function estimateContextTokens(body: ChatRequest): number {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const chars = messages.reduce(
+    (sum, m) =>
+      sum + flattenContent(m?.content).length + (m?.tool_calls ? JSON.stringify(m.tool_calls).length : 0),
+    Array.isArray(body.tools) ? JSON.stringify(body.tools).length : 0,
+  );
+  return Math.ceil(chars / 3);
 }
 
 /** Model list for /v1/models. Tools that probe the endpoint need this. */

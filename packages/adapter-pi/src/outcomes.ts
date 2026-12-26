@@ -27,7 +27,7 @@ export interface Outcome {
   at: number;
 }
 
-export type OutcomeStatus = "completed" | "verified_success" | "failed";
+export type OutcomeStatus = "completed" | "verified_success" | "failed" | "aborted";
 
 const MAX_RECORDS = 5_000;
 export const OUTCOME_HALF_LIFE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -85,8 +85,8 @@ export function signalsFromOutcomes(
   for (const o of finalOutcomes.values()) {
     const status = outcomeStatus(o);
     // A clean agent-loop completion says nothing about whether the requested
-    // code is correct. Only explicit verification and explicit failure teach.
-    if (status === "completed") continue;
+    // code is correct, and stopping a run says nothing about the model at all.
+    if (status === "completed" || status === "aborted") continue;
     const age = Math.max(0, now - o.at);
     const weight = halfLifeMs > 0 ? 0.5 ** (age / halfLifeMs) : 1;
     const keys = [
@@ -140,8 +140,10 @@ export function judgeRunStatus(messages: unknown[]): OutcomeStatus {
     const m = message as { role?: string; stopReason?: string; errorMessage?: string };
     if (m.role !== "assistant") continue;
     hasAssistantMessage = true;
+    // Checked first: an aborted request also carries an error message.
+    if (m.stopReason === "aborted") return "aborted";
     if (m.errorMessage) return "failed";
-    if (m.stopReason === "error" || m.stopReason === "aborted" || m.stopReason === "length") {
+    if (m.stopReason === "error" || m.stopReason === "length") {
       return "failed";
     }
   }

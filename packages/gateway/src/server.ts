@@ -1,20 +1,28 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import {
+  ClassificationCache,
+  DEFAULT_CONTEXT_TOKENS,
   defaultClassifierFloors,
   DecisionClassifier,
+  escalationFromEnv,
+  firstAnswer,
   KeywordClassifier,
-  keywordClassification,
   rankClassifierCandidates,
   ModelClassifier,
   route,
+  type RouteOptions,
   type Classification,
   type Classifier,
+  type CompletionFn,
   type DecisionFn,
   attributionHeaders,
   type Attribution,
   type CapacityState,
+  type TaskSpec,
   type ModelCapabilities,
+  type ReasoningEffort,
 } from "@vepando/switchyard-core";
 import { buildSnapshot, executeCodexRequest } from "@vepando/switchyard-catalog";
 import {
@@ -23,14 +31,18 @@ import {
   OPENROUTER_JEV_LATEST,
 } from "@vepando/switchyard-provider-openrouter";
 import {
+  estimateContextTokens,
   extractObjective,
   modelList,
+  requestedTools,
   requiresApiExecution,
   rewriteRequest,
   type ChatRequest,
 } from "./router.js";
+import { HttpError, readBody, rejectForeignCaller, requireJson } from "./guard.js";
 
-export interface GatewayOptions {
+export interface GatewayOptions
+  extends Pick<RouteOptions, "failureCostByRisk" | "preferPaidCapacityFactor"> {
   port?: number;
   host?: string;
   /** Upstream for executed requests. Defaults to OpenRouter. */
@@ -56,6 +68,7 @@ export interface GatewayOptions {
     messages: Array<{ role?: string; content?: unknown }>,
     model: ModelCapabilities,
     request?: ChatRequest,
+    options?: { signal?: AbortSignal; effort?: ReasoningEffort },
   ) => Promise<{ text: string }>;
 }
 
@@ -75,17 +88,21 @@ export async function createGateway(opts: GatewayOptions = {}): Promise<Gateway>
   const upstream = (opts.upstreamBaseUrl ?? "https://openrouter.ai/api/v1").replace(/\/$/, "");
   const freshnessMs = opts.freshnessMs ?? DEFAULT_FRESHNESS_MS;
   const now = opts.now ?? Date.now;
+  const escalation = opts.escalation ?? escalationFromEnv() ?? "always";
+  const classifierModel = opts.classifierModel ?? process.env.SWITCHYARD_CLASSIFIER_MODEL;
+  const decisionsBaseUrl = opts.decisionsBaseUrl ?? process.env.SWITCHYARD_DECISIONS_BASE_URL;
+
+  const host = opts.host ?? "127.0.0.1";
 
   let loadedAt = 0;
   let models: ModelCapabilities[] = [];
   let capacity: Record<string, CapacityState> = {};
-  let classifier: Classifier | undefined;
+  const keyword = new KeywordClassifier();
+  const chatCache = new ClassificationCache();
+  let chatFallback: Classifier = keyword;
 
-  const buildClassifier = (available: ModelCapabilities[]): Classifier => {
-    const keyword = new KeywordClassifier();
-    const escalation = opts.escalation ?? "always";
-    if (escalation === "never") return keyword;
-
+  /** Follows the catalog; the decision classifier around it keeps its cache. */
+  const buildChatFallback = (available: ModelCapabilities[]): Classifier => {
     const api = available.filter((model) => model.pricing.kind === "api");
     const floors = {
       ...defaultClassifierFloors,
@@ -93,86 +110,72 @@ export async function createGateway(opts: GatewayOptions = {}): Promise<Gateway>
       allowReasoning: true,
     };
     const ranked = rankClassifierCandidates(api, floors, 5);
-    const pinned = opts.classifierModel
-      ? api.find((model) => model.id === opts.classifierModel)
+    const pinned = classifierModel
+      ? api.find((model) => model.id === classifierModel)
       : undefined;
     const picked = pinned ?? ranked[0];
-    let fallback: Classifier = keyword;
+    if (!picked) return keyword;
 
-    if (picked) {
-      const ordered = [picked, ...ranked.filter((model) => model.id !== picked.id)];
-      const transport = createOpenRouterCompletion({
-        apiKey: opts.apiKey,
-        baseUrl: upstream,
-        attribution: opts.attribution,
-      });
-      const complete = async (request: Parameters<typeof transport>[0]) => {
-        let lastError: unknown;
-        for (const candidate of ordered) {
-          try {
-            return await transport({ ...request, model: candidate });
-          } catch (error) {
-            lastError = error;
-          }
-        }
-        throw lastError instanceof Error
-          ? lastError
-          : new Error("classifier unavailable");
-      };
-      fallback = new ModelClassifier({
-        models: api,
-        modelId: picked.id,
-        complete,
-        escalation: "always",
-        minSavingsFactor: 0,
-      });
-    }
-
-    const decide =
-      opts.decisionFn ??
-      (opts.models && !opts.decisionsBaseUrl
-        ? undefined
-        : createOpenRouterDecision({
-            apiKey: opts.apiKey,
-            baseUrl: upstream,
-            decisionsBaseUrl: opts.decisionsBaseUrl,
-            appUrl: opts.attribution?.referer,
-            appTitle: opts.attribution?.title,
-          }));
-    if (!decide) return keyword;
-
-    return new DecisionClassifier({
-      model: OPENROUTER_JEV_LATEST,
-      decide,
-      fallback,
-      escalation,
-      now,
+    const ordered = [picked, ...ranked.filter((model) => model.id !== picked.id)];
+    const complete: CompletionFn = (request) =>
+      firstAnswer(ordered, (candidate, timeoutMs) =>
+        createOpenRouterCompletion({
+          apiKey: opts.apiKey,
+          baseUrl: upstream,
+          attribution: opts.attribution,
+          timeoutMs,
+        })({ ...request, model: candidate }),
+      );
+    return new ModelClassifier({
+      models: api,
+      modelId: picked.id,
+      complete,
+      cache: chatCache,
+      escalation: "always",
+      minSavingsFactor: 0,
     });
   };
+
+  const decide =
+    opts.decisionFn ??
+    (opts.models && !decisionsBaseUrl
+      ? undefined
+      : createOpenRouterDecision({
+          apiKey: opts.apiKey,
+          baseUrl: upstream,
+          decisionsBaseUrl,
+          appUrl: opts.attribution?.referer,
+          appTitle: opts.attribution?.title,
+        }));
+  const classifier: Classifier =
+    escalation === "never" || !decide
+      ? keyword
+      : new DecisionClassifier({
+          model: OPENROUTER_JEV_LATEST,
+          decide,
+          fallback: { classify: (task) => chatFallback.classify(task) },
+          escalation,
+          now,
+        });
 
   const refresh = async (force = false) => {
     if (!force && models.length > 0 && now() - loadedAt < freshnessMs) return;
     if (opts.models) {
-      models = opts.models;
+      models = opts.models.filter(isExecutable);
       capacity = opts.capacity ?? {};
       loadedAt = now();
-      classifier = buildClassifier(models);
+      chatFallback = buildChatFallback(models);
       return;
     }
     const snapshot = await buildSnapshot();
-    models = snapshot.models;
+    models = snapshot.models.filter(isExecutable);
     capacity = snapshot.capacity;
     loadedAt = now();
-
-    classifier = buildClassifier(models);
-  };
-
-  const classify = async (objective: string): Promise<Classification> => {
-    if (!classifier) return keywordClassification({ objective });
-    return classifier.classify({ objective });
+    chatFallback = buildChatFallback(models);
   };
 
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
+    rejectForeignCaller(req, host);
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 
     if (url.pathname === "/healthz") {
@@ -189,6 +192,7 @@ export async function createGateway(opts: GatewayOptions = {}): Promise<Gateway>
     }
 
     if (url.pathname === "/v1/chat/completions" && req.method === "POST") {
+      requireJson(req);
       const raw = await readBody(req);
       let body: ChatRequest;
       try {
@@ -199,13 +203,31 @@ export async function createGateway(opts: GatewayOptions = {}): Promise<Gateway>
         return;
       }
 
+      // Stop paying for tokens nobody is reading.
+      const abandoned = new AbortController();
+      res.on("close", () => {
+        if (!res.writableFinished) abandoned.abort();
+      });
+
       await refresh();
       const objective = extractObjective(body.messages) || "coding task";
-      const classification = await classify(objective);
+      const classification = await classifier.classify({ objective });
       const candidates = requiresApiExecution(body)
         ? models.filter((model) => model.pricing.kind === "api")
         : models;
-      let decision = route({ objective }, candidates, classification, { capacity });
+      const task: TaskSpec = {
+        objective,
+        // Raise the scorer's assumption, never lower it: a short first message is
+        // not a cheap agent run, and pricing it as one favours the frontier.
+        contextTokens: Math.max(DEFAULT_CONTEXT_TOKENS, estimateContextTokens(body)),
+        requiredTools: requestedTools(body),
+      };
+      const routeOptions: RouteOptions = {
+        capacity,
+        failureCostByRisk: opts.failureCostByRisk,
+        preferPaidCapacityFactor: opts.preferPaidCapacityFactor,
+      };
+      let decision = route(task, candidates, classification, routeOptions);
 
       if (!decision.model) {
         res.writeHead(503, { "content-type": "application/json" });
@@ -226,10 +248,13 @@ export async function createGateway(opts: GatewayOptions = {}): Promise<Gateway>
       if (decision.model.pricing.kind === "subscription") {
         const run =
           opts.executeSubscription ??
-          ((_messages, model, request) =>
-            executeCodexRequest(request ?? { messages: _messages }, model));
+          ((_messages, model, request, options) =>
+            executeCodexRequest(request ?? { messages: _messages }, model, options));
         try {
-          const result = await run(body.messages ?? [], decision.model, body);
+          const result = await run(body.messages ?? [], decision.model, body, {
+            signal: abandoned.signal,
+            effort: decision.effort,
+          });
           const payload = completion(body, decision.model, result.text);
           res.writeHead(200, {
             "content-type": body.stream ? "text/event-stream" : "application/json",
@@ -239,13 +264,14 @@ export async function createGateway(opts: GatewayOptions = {}): Promise<Gateway>
           res.end(body.stream ? streamCompletion(payload, result.text) : JSON.stringify(payload));
           return;
         } catch (err) {
+          if (abandoned.signal.aborted) return;
           // Fail over to API routing rather than break the turn.
           console.warn(`[switchyard] codex execution failed: ${(err as Error).message}`);
           decision = route(
-            { objective, skipModels: [decision.model.id] },
+            { ...task, skipModels: [decision.model.id] },
             models.filter((model) => model.pricing.kind === "api"),
             classification,
-            { capacity },
+            routeOptions,
           );
           if (!decision.model) {
             res.writeHead(503, { "content-type": "application/json" });
@@ -255,7 +281,7 @@ export async function createGateway(opts: GatewayOptions = {}): Promise<Gateway>
         }
       }
 
-      const { body: forwarded } = rewriteRequest(body, decision.model);
+      const { body: forwarded } = rewriteRequest(body, decision.model, decision.effort);
 
       const upstreamRes = await fetch(`${upstream}/chat/completions`, {
         method: "POST",
@@ -265,6 +291,7 @@ export async function createGateway(opts: GatewayOptions = {}): Promise<Gateway>
           ...attributionHeaders(opts.attribution ?? {}),
         },
         body: JSON.stringify(forwarded),
+        signal: abandoned.signal,
       });
 
       res.writeHead(upstreamRes.status, {
@@ -275,9 +302,9 @@ export async function createGateway(opts: GatewayOptions = {}): Promise<Gateway>
       });
 
       if (upstreamRes.body) {
-        Readable.fromWeb(upstreamRes.body as never).pipe(res);
+        await pipeline(Readable.fromWeb(upstreamRes.body as never), res);
       } else {
-        res.end(await upstreamRes.text());
+        res.end();
       }
       return;
     }
@@ -288,12 +315,22 @@ export async function createGateway(opts: GatewayOptions = {}): Promise<Gateway>
 
   const server = createServer((req, res) => {
     void handle(req, res).catch((err: unknown) => {
-      res.writeHead(500, { "content-type": "application/json" });
+      // Mid-stream there is no status left to send: cut the connection so the
+      // client sees a failed response instead of a short one.
+      if (res.headersSent || res.destroyed) {
+        res.destroy();
+        return;
+      }
+      const status = err instanceof HttpError ? err.status : 500;
+      res.writeHead(status, {
+        "content-type": "application/json",
+        ...(status === 413 ? { connection: "close" } : {}),
+      });
       res.end(JSON.stringify({ error: { message: (err as Error).message } }));
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(opts.port ?? 0, opts.host ?? "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => server.listen(opts.port ?? 0, host, resolve));
   const address = server.address();
   const port = typeof address === "object" && address ? address.port : (opts.port ?? 0);
 
@@ -357,8 +394,7 @@ function streamCompletion(payload: ReturnType<typeof completion>, text: string):
   return `data: ${JSON.stringify(content)}\n\ndata: ${JSON.stringify(finished)}\n\ndata: [DONE]\n\n`;
 }
 
-async function readBody(req: IncomingMessage): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(chunk as Buffer);
-  return Buffer.concat(chunks).toString("utf8");
+/** Local models have their own endpoint, which this gateway does not forward to. */
+function isExecutable(model: ModelCapabilities): boolean {
+  return model.pricing.kind !== "local";
 }

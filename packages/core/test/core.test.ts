@@ -4,6 +4,8 @@ import {
   defaultClassifierFloors,
   defaultQuotaConfig,
   effectiveInputPer1M,
+  escalationFromEnv,
+  firstAnswer,
   filterCandidates,
   inferKind,
   classifierInput,
@@ -412,5 +414,40 @@ describe("classifier", () => {
     expect((await c.classify(small)).complexity).toBe("simple");
     expect((await c.classify(distributed)).complexity).toBe("complex");
     expect(complete).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("audit regressions", () => {
+  it("prunes models without tool calling when the task needs tools", () => {
+    const noTools = { ...mid, supportsTools: undefined, capabilities: { toolCalling: false } };
+    const task = { objective: "x", requiredTools: ["bash"] };
+    expect(filterCandidates(task, "debug", "simple", [noTools]).survivors).toEqual([]);
+    expect(filterCandidates({ objective: "x" }, "debug", "simple", [noTools]).survivors).toHaveLength(1);
+  });
+
+  it("requires admission for frontier work, not only for complex work", () => {
+    const strong = { ...large, capabilityScore: 0.8 };
+    for (const complexity of ["complex", "frontier"] as const) {
+      const classification = { kind: "plan", complexity, confidence: 1, source: "explicit" } as const;
+      expect(route({ objective: "x" }, [strong], classification).admissionRequired).toBe(true);
+    }
+  });
+
+  it("stops trying classifier candidates when the shared time budget is spent", async () => {
+    const attempt = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      throw new Error("slow failure");
+    });
+    await expect(firstAnswer([cheap, mid, large], attempt, 20)).rejects.toThrow("slow failure");
+    expect(attempt).toHaveBeenCalledOnce();
+  });
+
+  it("keeps classification local when SWITCHYARD_ESCALATION is misspelled", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    expect(escalationFromEnv({ SWITCHYARD_ESCALATION: "nevr" })).toBe("never");
+    expect(warn).toHaveBeenCalledOnce();
+    warn.mockRestore();
+    expect(escalationFromEnv({ SWITCHYARD_ESCALATION: "uncertain" })).toBe("uncertain");
+    expect(escalationFromEnv({})).toBeUndefined();
   });
 });

@@ -12,9 +12,11 @@ import { known, unknown } from "@vepando/switchyard-core";
 
 export interface OpenRouterBenchmarks {
   artificial_analysis?: {
-    intelligence_index?: number;
-    coding_index?: number;
-    agentic_index?: number;
+    intelligence_index?: number | null;
+    coding_index?: number | null;
+    agentic_index?: number | null;
+    coding_agent_index?: number | null;
+    engineering_index?: number | null;
   };
 }
 
@@ -55,6 +57,26 @@ export function tierFromCapability(score: number | undefined): Tier {
   return "small";
 }
 
+/**
+ * Every threshold in core is calibrated on the original coding index, whose best
+ * models scored about 0.80. OpenRouter stopped publishing it (it is null now), so
+ * the replacements are scaled to put their current leaders (60 and 70) at 0.80.
+ * First published index wins. `npm run check:live` fails when this drifts.
+ */
+const CAPABILITY_INDEXES = [
+  ["coding_index", 100],
+  ["coding_agent_index", 75],
+  ["engineering_index", 87.5],
+] as const;
+
+function capabilityFrom(benchmarks: OpenRouterBenchmarks | undefined): number | undefined {
+  for (const [index, scale] of CAPABILITY_INDEXES) {
+    const value = benchmarks?.artificial_analysis?.[index];
+    if (typeof value === "number") return Math.min(1, value / scale);
+  }
+  return undefined;
+}
+
 function parsePricePerMillion(raw: string | undefined): Known<number> {
   if (raw === undefined) return unknown("no price published");
   const n = Number(raw);
@@ -69,8 +91,7 @@ export function mapOpenRouterModel(raw: OpenRouterModel): ModelCapabilities {
   const reasoning = params.includes("reasoning") || params.includes("include_reasoning");
   const outputModalities = raw.architecture?.output_modalities;
   const textOutput = outputModalities ? outputModalities.includes("text") : undefined;
-  const codingIndex = raw.benchmarks?.artificial_analysis?.coding_index;
-  const capabilityScore = codingIndex === undefined ? undefined : codingIndex / 100;
+  const capabilityScore = capabilityFrom(raw.benchmarks);
 
   const inputPer1M = parsePricePerMillion(raw.pricing?.prompt);
   const outputPer1M = parsePricePerMillion(raw.pricing?.completion);
@@ -85,6 +106,7 @@ export function mapOpenRouterModel(raw: OpenRouterModel): ModelCapabilities {
   return {
     id: raw.id,
     provider: raw.id.split("/")[0] ?? "openrouter",
+    executionProvider: "openrouter",
     displayName: raw.name,
     tier: tierFromCapability(capabilityScore),
     capabilityScore,
@@ -167,6 +189,8 @@ export class FileCatalogCache implements CatalogCache {
   }
 }
 
+const CATALOG_TIMEOUT_MS = 10_000;
+
 /**
  * Fetches the full catalog, caches it with an ETag, and serves stale data
  * rather than failing when the network is unavailable. Routing must never
@@ -188,6 +212,11 @@ export class OpenRouterSource implements ModelSource {
     this.ttlMs = opts.ttlMs ?? 6 * 60 * 60 * 1000;
   }
 
+  /** The cache is an optimisation: failing to write it must not cost us the catalog. */
+  private async store(value: CachedCatalog): Promise<void> {
+    await this.cache.write(value).catch(() => undefined);
+  }
+
   async list(force = false): Promise<SourceResult> {
     const cached = await this.cache.read();
     const fresh = cached && Date.now() - cached.fetchedAt < this.ttlMs;
@@ -205,9 +234,12 @@ export class OpenRouterSource implements ModelSource {
       if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
       if (cached?.etag) headers["if-none-match"] = cached.etag;
 
-      const res = await this.fetchFn(`${this.baseUrl}/models`, { headers });
+      const res = await this.fetchFn(`${this.baseUrl}/models`, {
+        headers,
+        signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS),
+      });
       if (res.status === 304 && cached) {
-        await this.cache.write({ ...cached, fetchedAt: Date.now() });
+        await this.store({ ...cached, fetchedAt: Date.now() });
         return {
           source: this.id,
           models: cached.models.map(mapOpenRouterModel),
@@ -220,7 +252,8 @@ export class OpenRouterSource implements ModelSource {
 
       const body = (await res.json()) as { data?: OpenRouterModel[] };
       const models = body.data ?? [];
-      await this.cache.write({
+      if (models.length === 0) throw new Error("openrouter returned an empty catalog");
+      await this.store({
         fetchedAt: Date.now(),
         etag: res.headers.get("etag") ?? cached?.etag,
         models,

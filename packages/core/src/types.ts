@@ -89,6 +89,13 @@ export interface ModelCapabilities {
   /** Stable identity used in route decisions: `provider/id`. */
   id: string;
   provider: string;
+  /**
+   * Host provider that runs this catalog route ("openrouter", "openai-codex").
+   * `provider` is the vendor, which is not who executes or bills the request.
+   */
+  executionProvider?: string;
+  /** Model id the execution backend expects, when it differs from `id`. */
+  executionId?: string;
   displayName?: string;
   tier: Tier;
   /**

@@ -12,6 +12,8 @@ import type { CapacityState, ModelCapabilities, Usage } from "@vepando/switchyar
 export interface CodexModelSpec {
   id: string;
   displayName: string;
+  /** Backend model id, such as "gpt-6.2-sol". Resolved from the live catalog when unset. */
+  codexId?: string;
   tier: ModelCapabilities["tier"];
   /** Amortized plan price, USD per 1M tokens. The calibration knob. */
   amortizedPer1M: number;
@@ -106,6 +108,8 @@ export async function detectCodexEnvironment(
 export interface CodexSourceOptions {
   /** Measured quota, when a usage source could read it. */
   usage?: Usage;
+  /** The account is over a limit, so no Codex model can run until it resets. */
+  limitReached?: boolean;
   /** Models the usage endpoint reports as unavailable right now. */
   unavailableIds?: string[];
 }
@@ -131,14 +135,22 @@ export class CodexSubscriptionSource {
     const models = this.models.map<ModelCapabilities>((m) => {
       capacity[m.id] = !usable
         ? { available: false, reason: "codex CLI or ChatGPT login not detected" }
-        : blocked.has(m.id)
-          ? { available: false, reason: "usage endpoint reports this model unavailable" }
-          : this.opts.usage
-            ? { available: true, usage: this.opts.usage }
-            : { available: "unknown", reason: "logged in; quota not measured" };
+        : this.opts.limitReached
+          ? {
+              available: false,
+              reason: "Codex usage limit reached",
+              unavailableUntilMs: this.opts.usage?.resetsAtMs,
+            }
+          : blocked.has(m.id)
+            ? { available: false, reason: "usage endpoint reports this model unavailable" }
+            : this.opts.usage
+              ? { available: true, usage: this.opts.usage }
+              : { available: "unknown", reason: "logged in; quota not measured" };
       return {
         id: m.id,
         provider: this.id,
+        executionProvider: "openai-codex",
+        executionId: m.codexId,
         displayName: m.displayName,
         tier: m.tier,
         capabilityScore: m.declaredCapability,

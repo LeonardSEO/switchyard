@@ -19,6 +19,8 @@ import type { Usage } from "@vepando/switchyard-core";
 
 export interface UsageReading {
   usage?: Usage;
+  /** The backend refuses requests until the reported window resets. */
+  limitReached?: boolean;
   /** Per-model availability, keyed by the upstream model name. */
   modelAvailability?: Record<string, boolean>;
   planType?: string;
@@ -81,7 +83,7 @@ export class CodexAuthUsageSource implements UsageSource {
       };
       if (auth.tokens?.account_id) headers["chatgpt-account-id"] = auth.tokens.account_id;
 
-      const res = await fetchFn(url, { headers });
+      const res = await fetchFn(url, { headers, signal: AbortSignal.timeout(10_000) });
       if (!res.ok) {
         return { source: this.id, note: `usage endpoint returned ${res.status}` };
       }
@@ -92,7 +94,8 @@ export class CodexAuthUsageSource implements UsageSource {
   }
 
   private parse(body: WhamUsage): UsageReading {
-    const w = body.rate_limit?.primary_window ?? body.rate_limit?.secondary_window;
+    const limits = body.rate_limit;
+    const w = tightestWindow(limits?.primary_window, limits?.secondary_window);
     if (!w || w.used_percent === undefined) {
       return { source: this.id, note: "usage response has no rate limit window" };
     }
@@ -115,6 +118,7 @@ export class CodexAuthUsageSource implements UsageSource {
         resetsAtMs: w.reset_at === undefined ? undefined : w.reset_at * 1000,
         source: "codex-auth",
       },
+      limitReached: limits?.limit_reached === true || limits?.allowed === false,
       modelAvailability,
       planType: body.plan_type,
       source: this.id,
@@ -144,6 +148,13 @@ interface Window {
   reset_at?: number;
 }
 
+/** Every window applies at once, so the one with the least left is the real limit. */
+function tightestWindow(...windows: Array<Window | null | undefined>): Window | undefined {
+  return windows
+    .filter((w): w is Window => w?.used_percent !== undefined)
+    .sort((a, b) => b.used_percent! - a.used_percent!)[0];
+}
+
 /** Optional: only used when it happens to be installed. */
 export class CodexBarUsageSource implements UsageSource {
   readonly id = "codexbar";
@@ -160,7 +171,7 @@ export class CodexBarUsageSource implements UsageSource {
   ) {
     this.binary = opts.binary ?? "codexbar";
     this.provider = opts.provider ?? "codex";
-    this.timeoutMs = opts.timeoutMs ?? 30_000;
+    this.timeoutMs = opts.timeoutMs ?? 10_000;
     this.runner = opts.runner;
   }
 
@@ -178,7 +189,7 @@ export class CodexBarUsageSource implements UsageSource {
       }>;
       const entries = Array.isArray(parsed) ? parsed : [parsed];
       const entry = entries.find((e) => (e.provider ?? "") === this.provider) ?? entries[0];
-      const w = entry?.usage?.secondary ?? entry?.usage?.primary;
+      const w = tightestWindow(entry?.usage?.primary, entry?.usage?.secondary);
       if (!w || w.used_percent === undefined) {
         return { source: this.id, note: "codexbar returned no usage window" };
       }

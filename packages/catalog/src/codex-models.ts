@@ -92,8 +92,13 @@ export function resolveRoster(
   const matches = specs.map((s) => matchCapability(s, catalog));
   const resolved = specs.map((spec, i) => {
     const m = matches[i];
-    if (m?.capability === undefined) return spec;
-    return { ...spec, declaredCapability: m.capability };
+    // Run the version whose score we route on. OpenRouter and Codex share slugs.
+    const slug = m?.matchedCatalogId?.match(/^openai\/([^:]+)/)?.[1];
+    return {
+      ...spec,
+      codexId: spec.codexId ?? slug,
+      declaredCapability: m?.capability ?? spec.declaredCapability,
+    };
   });
   return { specs: resolved, matches };
 }

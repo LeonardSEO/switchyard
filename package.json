@@ -13,6 +13,8 @@
     "bench": "tsx eval/benchmark.ts",
     "bench:live": "tsx scripts/bench-live.ts",
     "catalog": "tsx scripts/catalog.ts",
+    "check:live": "tsx scripts/check-live.ts",
+    "smoke": "node scripts/smoke.mjs",
     "typecheck": "tsc --noEmit",
     "eval:classifier": "tsx scripts/classifier-eval.ts",
     "outcomes": "tsx scripts/outcomes.ts",

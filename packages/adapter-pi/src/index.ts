@@ -1,6 +1,8 @@
 import {
   DEFAULT_DECISION_CACHE_TTL_MS,
   DecisionClassifier,
+  escalationFromEnv,
+  firstAnswer,
   effectiveInputPer1M,
   KeywordClassifier,
   ModelClassifier,
@@ -8,11 +10,11 @@ import {
   pickCheapestClassifier,
   rankClassifierCandidates,
   route,
-  ClassificationCache,
   type Classification,
   type Classifier,
   type CompletionFn,
   type ModelCapabilities,
+  type RouteOptions,
   type RoutingSignal,
   type TaskSpec,
 } from "@vepando/switchyard-core";
@@ -31,7 +33,7 @@ import type {
 } from "./pi.js";
 import { matchPiModel } from "./pi.js";
 import { buildProjectContext } from "./project-context.js";
-import { createPiCompletion, resolvePiOpenRouterAuth } from "./completion.js";
+import { ClassifierHttpError, createPiCompletion, resolvePiOpenRouterAuth } from "./completion.js";
 import {
   appendOutcome,
   judgeRunStatus,
@@ -42,6 +44,7 @@ import {
 } from "./outcomes.js";
 import {
   clearClassificationCache,
+  diskCacheKey,
   loadCache,
   loadFailures,
   loadLatencies,
@@ -56,7 +59,8 @@ export * from "./store.js";
 export * from "./completion.js";
 export * from "./project-context.js";
 
-export interface AdapterOptions {
+export interface AdapterOptions
+  extends Pick<RouteOptions, "failureCostByRisk" | "preferPaidCapacityFactor"> {
   /** Injectable for tests; defaults to the live snapshot builder. */
   loadSnapshot?: () => Promise<Snapshot>;
   outcomeFile?: string;
@@ -78,6 +82,7 @@ export interface AdapterOptions {
    * When to spend a classification call. Default "always" (measured 8/10 vs
    * 5/10 for keywords). Use "uncertain" to save the round trip, or "never" for
    * offline or private use where no objective should leave the machine.
+   * SWITCHYARD_ESCALATION sets it for installs that cannot pass options.
    */
   escalation?: "always" | "uncertain" | "never";
   /**
@@ -89,7 +94,7 @@ export interface AdapterOptions {
    * riding the same model. Set it lower to trade a little latency for accuracy.
    */
   reuseSimilarity?: number;
-  /** Include compact codebase context in classification. Default "auto". */
+  /** Include compact codebase context in classification. Default "auto"; also SWITCHYARD_PROJECT_CONTEXT. */
   projectContext?: "auto" | "none";
   /** Refresh catalog and Codex capacity during long-running sessions. Default 10 minutes. */
   snapshotFreshnessMs?: number;
@@ -146,6 +151,7 @@ export function createExtension(opts: AdapterOptions = {}) {
     let selectedRoutingActive = false;
     let applyingDecision = false;
     let selectedAutoModel: PiModelLike | undefined;
+    let lastTarget: PiModelLike | undefined;
     let agentRunning = false;
     let latestEvent: PiBeforeAgentStartEventLike | undefined;
     let latestContext: PiContextLike | undefined;
@@ -158,11 +164,17 @@ export function createExtension(opts: AdapterOptions = {}) {
     let lastProjectContext: string | undefined;
     let lastExplicitKind: TaskSpec["kind"];
     let lastExplicitComplexity: TaskSpec["complexity"];
-    let classifierPromise: Promise<Classifier> | undefined;
+    let classifier: Classifier | undefined;
+    let chatFallback: Promise<Classifier> | undefined;
+    let chatFallbackSnapshot: Snapshot | undefined;
     let cacheWritePromise: Promise<void> = Promise.resolve();
     const projectContextPromises = new Map<string, Promise<string>>();
     const now = opts.now ?? Date.now;
     const freshnessMs = opts.snapshotFreshnessMs ?? DEFAULT_SNAPSHOT_FRESHNESS_MS;
+    const escalation = opts.escalation ?? escalationFromEnv() ?? "always";
+    const projectContextMode =
+      opts.projectContext ??
+      (process.env.SWITCHYARD_PROJECT_CONTEXT?.trim().toLowerCase() === "none" ? "none" : "auto");
     const routingScope =
       opts.routingScope ??
       (process.env.SWITCHYARD_ROUTING_SCOPE === "selected-model" ? "selected-model" : "global");
@@ -196,7 +208,8 @@ export function createExtension(opts: AdapterOptions = {}) {
           // could recreate the cache immediately after this command returns.
           await cacheWritePromise.catch(() => undefined);
           await clearClassificationCache(opts.cacheFile);
-          classifierPromise = undefined;
+          classifier = undefined;
+          chatFallbackSnapshot = undefined;
           lastObjective = undefined;
           lastClassification = undefined;
           lastClassificationAt = undefined;
@@ -259,9 +272,12 @@ export function createExtension(opts: AdapterOptions = {}) {
      * answer is uncertain, so most turns cost nothing extra. It borrows Pi's
      * credentials rather than introducing an API key of its own.
      */
-    const getClassifier = (ctx: PiContextLike, snap: Snapshot): Promise<Classifier> => {
-      if (!classifierPromise) {
-        classifierPromise = (async () => {
+    const getClassifier = (ctx: PiContextLike, snap: Snapshot): Classifier => {
+      // The chat fallback follows the catalog; the decision cache outlives it.
+      if (chatFallbackSnapshot !== snap) {
+        chatFallbackSnapshot = snap;
+        chatFallback = (async () => {
+          await cacheWritePromise.catch(() => undefined);
           const candidates = snap.models.filter(
             (m) => m.pricing.kind === "api" || m.pricing.kind === "local",
           );
@@ -301,10 +317,9 @@ export function createExtension(opts: AdapterOptions = {}) {
 
             const cache = new Map(Object.entries(await loadCache(opts.cacheFile)));
             const diskCache = {
-              get: (task: { kind?: string; objective: string }) =>
-                cache.get(ClassificationCache.key(task as never)),
-              set: (task: { kind?: string; objective: string }, value: Classification) => {
-                cache.set(ClassificationCache.key(task as never), value);
+              get: (task: TaskSpec) => cache.get(diskCacheKey(task)),
+              set: (task: TaskSpec, value: Classification) => {
+                cache.set(diskCacheKey(task), value);
                 const snapshot = Object.fromEntries(cache);
                 cacheWritePromise = cacheWritePromise
                   .catch(() => undefined)
@@ -330,18 +345,19 @@ export function createExtension(opts: AdapterOptions = {}) {
             });
           }
 
-          return new DecisionClassifier({
-            model: OPENROUTER_JEV_LATEST,
-            decide: createOpenRouterDecision({
-              resolveAuth: () => resolvePiOpenRouterAuth(ctx),
-            }),
-            fallback: fallbackClassifier,
-            escalation: opts.escalation ?? "always",
-            now,
-          });
+          return fallbackClassifier;
         })();
       }
-      return classifierPromise;
+      classifier ??= new DecisionClassifier({
+        model: OPENROUTER_JEV_LATEST,
+        decide: createOpenRouterDecision({
+          resolveAuth: () => resolvePiOpenRouterAuth(ctx),
+        }),
+        fallback: { classify: async (task) => (await chatFallback!).classify(task) },
+        escalation,
+        now,
+      });
+      return classifier;
     };
 
     const load = (): Promise<Snapshot> => {
@@ -359,25 +375,60 @@ export function createExtension(opts: AdapterOptions = {}) {
       return snapshotPromise;
     };
 
-    const routeTurn = async (
-      event: PiBeforeAgentStartEventLike,
-      ctx: PiContextLike,
-      bypassScope = false,
-    ) => {
-      const objective = event?.prompt?.trim();
-      if (!objective || objective.length < 3) return;
-
-      if (routingScope === "selected-model" && !bypassScope) {
+    const routeTurn = async (event: PiBeforeAgentStartEventLike, ctx: PiContextLike) => {
+      if (routingScope === "selected-model") {
         if (isSwitchyardAuto(ctx.model)) {
           selectedRoutingActive = true;
           selectedAutoModel = ctx.model;
         }
         if (!selectedRoutingActive) return;
       }
+      const routed = await applyRoute(event, ctx);
+      if (!routed && selectedRoutingActive) await leaveControlModel(ctx);
+    };
+
+    /**
+     * `switchyard/auto` cannot answer a request, so a turn we could not route
+     * still needs a real model: the last one we chose, else any Pi can run.
+     */
+    const leaveControlModel = async (ctx: PiContextLike) => {
+      const candidates = [
+        ...(lastTarget ? [lastTarget] : []),
+        ...(ctx.modelRegistry?.getAvailable?.() ?? []),
+      ].filter((m) => m.provider !== "switchyard");
+      for (const model of candidates) {
+        if (!(await setModel(model))) continue;
+        if (model !== lastTarget) {
+          ctx.ui?.notify?.(`switchyard could not route this turn; using ${model.id}`, "warning");
+        }
+        return;
+      }
+      ctx.ui?.notify?.("switchyard could not route this turn and found no model to run it", "error");
+    };
+
+    const setModel = async (model: PiModelLike): Promise<boolean> => {
+      try {
+        applyingDecision = true;
+        return await pi.setModel(model);
+      } catch {
+        return false;
+      } finally {
+        applyingDecision = false;
+      }
+    };
+
+    /** Returns whether a routed model is now active. */
+    const applyRoute = async (
+      event: PiBeforeAgentStartEventLike,
+      ctx: PiContextLike,
+    ): Promise<boolean> => {
+      const objective = event?.prompt?.trim();
+      // "ok" or "y" continues whatever is running; it is not a task to classify.
+      if (!objective || objective.length < 3) return false;
 
       let projectContext = "";
       const cwd = event.systemPromptOptions?.cwd ?? ctx.cwd ?? process.cwd();
-      if (opts.projectContext !== "none") {
+      if (projectContextMode !== "none") {
         const loadedContextFiles = event.systemPromptOptions?.contextFiles ?? [];
         const contextFilesKey = loadedContextFiles
           .map((file) => `${file.path ?? ""}:${file.content ?? ""}`)
@@ -395,7 +446,7 @@ export function createExtension(opts: AdapterOptions = {}) {
       try {
         snapshot = await load();
       } catch {
-        return; // No catalog, no opinion: leave Pi's model alone.
+        return false; // No catalog, no opinion: leave Pi's model alone.
       }
 
       availableCache = ctx.modelRegistry?.getAvailable?.() ?? [];
@@ -408,7 +459,7 @@ export function createExtension(opts: AdapterOptions = {}) {
           piModelByModelId.set(m.id, found);
         }
       }
-      if (routable.length === 0) return;
+      if (routable.length === 0) return false;
 
       const hostContextTokens = ctx.getContextUsage?.().tokens ?? undefined;
       const hostTools = event.systemPromptOptions?.selectedTools;
@@ -436,9 +487,7 @@ export function createExtension(opts: AdapterOptions = {}) {
       if (reuse && lastClassification) {
         classification = { ...lastClassification };
       } else {
-        classification = await getClassifier(ctx, snapshot).then((c) =>
-          c.classify(task),
-        );
+        classification = await getClassifier(ctx, snapshot).classify(task);
         // A provider/auth/HTTP failure degrades to the local classifier. That
         // keeps this turn working, but it must not become a reusable session
         // result; the persistent classifier cache already follows this rule.
@@ -469,13 +518,17 @@ export function createExtension(opts: AdapterOptions = {}) {
         routable,
         classification,
         snapshot,
-        signals,
+        {
+          signals,
+          failureCostByRisk: opts.failureCostByRisk,
+          preferPaidCapacityFactor: opts.preferPaidCapacityFactor,
+        },
         opts.admissionPolicy ?? "notify",
       );
-      if (!decision) return;
+      if (!decision) return false;
 
       const target = piModelByModelId.get(decision.modelId);
-      if (!target) return;
+      if (!target) return false;
 
       pending = {
         runId: randomUUID(),
@@ -493,19 +546,16 @@ export function createExtension(opts: AdapterOptions = {}) {
       };
 
       try {
-        applyingDecision = true;
         await pi.setThinkingLevel(decision.effort);
-        const ok = await pi.setModel(target);
-        if (!ok) {
-          pending = undefined;
-          return;
-        }
       } catch {
         pending = undefined;
-        return;
-      } finally {
-        applyingDecision = false;
+        return false;
       }
+      if (!(await setModel(target))) {
+        pending = undefined;
+        return false;
+      }
+      lastTarget = target;
 
       if (!opts.quiet) {
         ctx.ui?.notify?.(
@@ -515,6 +565,7 @@ export function createExtension(opts: AdapterOptions = {}) {
           "info",
         );
       }
+      return true;
     };
 
     pi.on("before_agent_start", async (event: PiBeforeAgentStartEventLike, ctx: PiContextLike) => {
@@ -534,33 +585,30 @@ export function createExtension(opts: AdapterOptions = {}) {
       // OMP prewalk can hand off after the agent has already started. Route
       // that handoff immediately so the control model is never sent upstream.
       if (selectedRoutingActive && agentRunning && latestEvent && latestContext) {
-        await routeTurn(latestEvent, latestContext, true);
+        await routeTurn(latestEvent, latestContext);
       }
     });
 
     pi.on("agent_end", async (event: { messages?: unknown[] }) => {
       agentRunning = false;
-      if (!pending) return;
-      const run = pending;
-      pending = undefined;
-      lastRun = run;
-      lastMarkedStatus = undefined;
-      await appendOutcome(
-        {
-          ...run,
-          status: judgeRunStatus(event?.messages ?? []),
-          at: now(),
-        },
-        opts.outcomeFile ?? outcomesPath(),
-      );
+      if (pending) {
+        const run = pending;
+        pending = undefined;
+        lastRun = run;
+        lastMarkedStatus = undefined;
+        await appendOutcome(
+          {
+            ...run,
+            status: judgeRunStatus(event?.messages ?? []),
+            at: now(),
+          },
+          opts.outcomeFile ?? outcomesPath(),
+        );
+      }
 
+      // Also after a turn we could not route, or routing would stay off.
       if (routingScope === "selected-model" && selectedRoutingActive && selectedAutoModel) {
-        try {
-          applyingDecision = true;
-          await pi.setModel(selectedAutoModel);
-        } finally {
-          applyingDecision = false;
-        }
+        await setModel(selectedAutoModel);
       }
     });
   };
@@ -600,7 +648,7 @@ function routeSafely(
   routable: ModelCapabilities[],
   classification: Classification,
   snapshot: Snapshot,
-  signals: Record<string, RoutingSignal>,
+  options: RouteOptions,
   admissionPolicy: "escalate" | "notify" | "ignore",
 ) {
   try {
@@ -608,7 +656,7 @@ function routeSafely(
       task,
       routable,
       classification,
-      { capacity: snapshot.capacity, signals },
+      { ...options, capacity: snapshot.capacity },
     );
     if (!decision.model) return undefined;
     let selected = decision.model;
@@ -655,23 +703,21 @@ function timedCompletion(
   backups: ModelCapabilities[] = [],
   failureFile?: string,
 ): CompletionFn {
-  const inner = createPiCompletion(ctx);
-  return async (req) => {
-    let lastError: unknown;
-    for (const model of [primary, ...backups]) {
+  return (req) =>
+    firstAnswer([primary, ...backups], async (model, timeoutMs) => {
       const started = Date.now();
       try {
-        const res = await inner({ ...req, model });
+        const res = await createPiCompletion(ctx, { timeoutMs })({ ...req, model });
         void recordLatency(model.id, Date.now() - started, latencyFile);
         return res;
       } catch (err) {
-        lastError = err;
-        void recordLatency(model.id, Date.now() - started, latencyFile);
-        void recordFailure(model.id, failureFile);
+        if (!(err instanceof ClassifierHttpError && err.isAccountProblem)) {
+          void recordLatency(model.id, Date.now() - started, latencyFile);
+          void recordFailure(model.id, failureFile);
+        }
+        throw err;
       }
-    }
-    throw lastError instanceof Error ? lastError : new Error("classifier unavailable");
-  };
+    });
 }
 
 export default createExtension();

@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createServer, type Server } from "node:http";
+import { createServer, request, type RequestListener, type Server } from "node:http";
+import { Readable } from "node:stream";
 import type {
   DecisionRequest,
   DecisionResponse,
   ModelCapabilities,
 } from "@vepando/switchyard-core";
 import { createGateway } from "../src/index.js";
+import { readBody } from "../src/guard.js";
 import { extractObjective, modelList, requiresApiExecution, rewriteRequest } from "../src/index.js";
 
 const model = (id: string, price: number, capability: number): ModelCapabilities => ({
@@ -530,5 +532,149 @@ describe("subscription capacity in the gateway", () => {
     expect(events[0].choices[0].delta.content).toBe("streamed");
     expect(text).not.toContain('"message"');
     expect(text).toContain("data: [DONE]");
+  });
+});
+
+describe("audit regressions", () => {
+  async function serve(listener: RequestListener): Promise<string> {
+    const server = createServer(listener);
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    servers.push(server);
+    return `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+  }
+
+  /** Upstream that answers "ok" and records the request bodies it received. */
+  async function recorder() {
+    const bodies: Array<Record<string, any>> = [];
+    const url = await serve((req, res) => {
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", () => {
+        bodies.push(JSON.parse(raw));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+      });
+    });
+    return { url, bodies };
+  }
+
+  const chat = (body: Record<string, unknown> = {}, init: RequestInit = {}) =>
+    fetch(`http://127.0.0.1:${gateway!.port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "switchyard/auto",
+        messages: [{ role: "user", content: "rename a variable" }],
+        ...body,
+      }),
+      ...init,
+    });
+
+  it("survives an upstream that drops mid-stream and tells the client", async () => {
+    let drop = true;
+    const url = await serve((_req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      if (!drop) return void res.end("data: [DONE]\n\n");
+      res.write("data: partial\n\n");
+      setTimeout(() => res.destroy(), 20);
+    });
+    gateway = await createGateway({ models: pool, upstreamBaseUrl: url });
+    await expect(chat({ stream: true }).then((r) => r.text())).rejects.toThrow();
+    drop = false;
+    expect(await (await chat({ stream: true })).text()).toContain("[DONE]");
+  });
+
+  it("cancels the upstream request when the client disconnects", async () => {
+    let cancelled!: () => void;
+    const upstreamClosed = new Promise<void>((r) => (cancelled = r));
+    const url = await serve((_req, res) => {
+      res.on("close", cancelled);
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write("data: partial\n\n");
+    });
+    gateway = await createGateway({ models: pool, upstreamBaseUrl: url });
+    const client = new AbortController();
+    await chat({ stream: true }, { signal: client.signal });
+    client.abort();
+    await upstreamClosed;
+  });
+
+  it("refuses web pages, rebound hosts and non-JSON bodies before spending the key", async () => {
+    const { url, bodies } = await recorder();
+    gateway = await createGateway({ models: pool, upstreamBaseUrl: url, apiKey: "k" });
+    const json = { "content-type": "application/json" };
+    const status = (headers: Record<string, string>) =>
+      new Promise<number | undefined>((resolve, reject) => {
+        const req = request(
+          { port: gateway!.port, host: "127.0.0.1", path: "/v1/chat/completions", method: "POST", headers },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode);
+          },
+        );
+        req.on("error", reject);
+        req.end(JSON.stringify({ messages: [{ role: "user", content: "rename a variable" }] }));
+      });
+
+    expect(await status({ ...json, origin: "https://evil.example" })).toBe(403);
+    expect(await status({ ...json, origin: "null" })).toBe(403);
+    expect(await status({ ...json, host: "evil.example" })).toBe(403);
+    expect(await status({ "content-type": "text/plain" })).toBe(415);
+    expect(bodies).toHaveLength(0);
+    expect(await status({ ...json, origin: "vscode-webview://panel" })).toBe(200);
+    expect(await status({ ...json, host: "localhost:8787" })).toBe(200);
+  });
+
+  it("caps the request body", async () => {
+    const req = Readable.from([Buffer.alloc(6), Buffer.alloc(6)]) as never;
+    await expect(readBody(req, 10)).rejects.toMatchObject({ status: 413 });
+  });
+
+  it("never forwards a local model to the API upstream", async () => {
+    const { url, bodies } = await recorder();
+    const local: ModelCapabilities = {
+      ...model("ollama/llama", 0, 0.8),
+      pricing: { kind: "local", inputPer1M: { known: true, value: 0 }, outputPer1M: { known: true, value: 0 } },
+    };
+    gateway = await createGateway({ models: [local, ...pool], upstreamBaseUrl: url });
+    await chat();
+    expect(bodies[0]!.model).not.toBe("ollama/llama");
+  });
+
+  it("routes on the size and tools of the whole request", async () => {
+    const small = { ...model("small/context", 0.001, 0.8), maxContextTokens: 32_000 };
+    const toolless = {
+      ...model("no/tools", 0.002, 0.8),
+      capabilities: { structuredOutput: true, toolCalling: false },
+    };
+    const { url, bodies } = await recorder();
+    gateway = await createGateway({ models: [small, toolless, pool[1]!], upstreamBaseUrl: url });
+    const ask = { role: "user", content: "rename a variable" };
+    await chat();
+    await chat({ messages: [{ role: "system", content: "x".repeat(200_000) }, ask] });
+    await chat({
+      messages: [{ role: "system", content: "x".repeat(200_000) }, ask],
+      tools: [{ type: "function", function: { name: "bash" } }],
+    });
+    expect(bodies.map((b) => b.model)).toEqual(["small/context", "no/tools", "mid/flash"]);
+  });
+
+  it("forwards a supported effort and leaves the caller's own choice alone", () => {
+    const thinking = {
+      ...pool[1]!,
+      capabilities: { reasoning: true, reasoningEfforts: ["low", "high"] },
+    } as ModelCapabilities;
+    expect(rewriteRequest({}, thinking, "medium").body.reasoning).toEqual({ effort: "high" });
+    expect(rewriteRequest({}, thinking, "max").body.reasoning).toEqual({ effort: "high" });
+    expect(rewriteRequest({ reasoning_effort: "low" }, thinking, "max").body.reasoning).toBeUndefined();
+    expect(rewriteRequest({}, pool[1]!, "max").body.reasoning).toBeUndefined();
+  });
+
+  it("keeps cached classifications across a catalog refresh", async () => {
+    const decisionFn = vi.fn(async (r: DecisionRequest) => decisionResponse(r, "review", "simple"));
+    gateway = await createGateway({ models: pool, decisionFn, freshnessMs: 0 });
+    await explain(gateway, "Review this parser patch");
+    await explain(gateway, "Review this parser patch");
+    expect(decisionFn).toHaveBeenCalledOnce();
   });
 });

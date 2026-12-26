@@ -99,6 +99,7 @@ function rejectionReason(
   }
 
   if (task.requiredTools?.length) {
+    if (m.capabilities?.toolCalling === false) return "no tool calling";
     if (m.supportsTools !== undefined) {
       const missing = task.requiredTools.filter((t) => !m.supportsTools!.includes(t));
       if (missing.length) return `missing tools: ${missing.join(", ")}`;

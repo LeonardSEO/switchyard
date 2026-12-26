@@ -107,6 +107,41 @@ export interface CompletionResult {
 /** Injected by a provider package; core performs no I/O. */
 export type CompletionFn = (req: CompletionRequest) => Promise<CompletionResult>;
 
+/** Total time a chain of classifier calls may hold up a turn. */
+export const CLASSIFIER_BUDGET_MS = 20_000;
+const CLASSIFIER_CALL_TIMEOUT_MS = 10_000;
+
+/** Try candidates in order until one answers or the shared time budget runs out. */
+export async function firstAnswer<T>(
+  candidates: ModelCapabilities[],
+  attempt: (model: ModelCapabilities, timeoutMs: number) => Promise<T>,
+  budgetMs = CLASSIFIER_BUDGET_MS,
+): Promise<T> {
+  const deadline = Date.now() + budgetMs;
+  let lastError: unknown;
+  for (const candidate of candidates) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try {
+      return await attempt(candidate, Math.min(CLASSIFIER_CALL_TIMEOUT_MS, remaining));
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("classifier unavailable");
+}
+
+export type Escalation = "always" | "uncertain" | "never";
+
+/** SWITCHYARD_ESCALATION. An unrecognised value means "never": a typo must not send prompts out. */
+export function escalationFromEnv(env = process.env): Escalation | undefined {
+  const value = env.SWITCHYARD_ESCALATION?.trim().toLowerCase();
+  if (!value) return undefined;
+  if (value === "always" || value === "uncertain" || value === "never") return value;
+  console.warn(`[switchyard] unknown SWITCHYARD_ESCALATION "${value}"; classification stays local`);
+  return "never";
+}
+
 export interface ClassifierFloors {
   minContextTokens: number;
   /** Reject models known to be too weak to follow a JSON schema. */

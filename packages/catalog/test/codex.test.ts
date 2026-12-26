@@ -5,9 +5,17 @@ import {
   codexAuthPath,
   readCodexUsage,
 } from "../src/codex-usage";
-import { defaultCodexModels, matchCapability, resolveRoster } from "../src/index";
+import {
+  CodexSubscriptionSource,
+  defaultCodexModels,
+  matchCapability,
+  resolveRoster,
+} from "../src/index";
 import { executeCodexRequest } from "../src/codex-exec";
 import type { ModelCapabilities } from "@vepando/switchyard-core";
+
+const sse = (...events: unknown[]) =>
+  new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")).body;
 
 const auth = {
   auth_mode: "chatgpt",
@@ -166,7 +174,7 @@ describe("codex execution request", () => {
           sent = JSON.parse(init.body ?? "{}") as Record<string, unknown>;
           return {
             ok: true,
-            body: new ReadableStream({ start(controller) { controller.close(); } }),
+            body: sse({ type: "response.output_text.delta", delta: "done" }),
           } as Response;
         }) as typeof fetch,
       },
@@ -175,5 +183,94 @@ describe("codex execution request", () => {
     expect(sent?.instructions).toBe("System rules\n\nRepository rules");
     expect(sent?.max_output_tokens).toBe(321);
     expect(JSON.stringify(sent?.input)).toContain("Do the work");
+  });
+});
+
+describe("audit regressions", () => {
+  const codexModel = (id: string, executionId?: string): ModelCapabilities => ({
+    id,
+    provider: "codex-subscription",
+    executionId,
+    tier: "large",
+    pricing: { kind: "subscription", inputPer1M: { known: false }, outputPer1M: { known: false } },
+  });
+
+  async function execute(
+    events: unknown[],
+    model = codexModel("codex-sol"),
+    request: Record<string, unknown> = {},
+    effort?: "minimal" | "xhigh",
+  ) {
+    let sent: Record<string, any> = {};
+    const result = await executeCodexRequest(
+      { messages: [{ role: "user", content: "x" }], ...request },
+      model,
+      {
+        effort,
+        readAuth: async () => ({ accessToken: "token" }),
+        fetchFn: (async (_url: unknown, init: { body: string }) => {
+          sent = JSON.parse(init.body);
+          return { ok: true, body: sse(...events) };
+        }) as never,
+      },
+    );
+    return { ...result, sent };
+  }
+  const ok = { type: "response.output_text.delta", delta: "hi" };
+
+  it("throws on a failed or empty response so the caller can fail over", async () => {
+    const failed = { type: "response.failed", response: { error: { message: "overloaded" } } };
+    await expect(execute([ok, failed])).rejects.toThrow("overloaded");
+    await expect(execute([{ type: "response.completed" }])).rejects.toThrow("no text");
+  });
+
+  it("sends the routed effort in a form Codex accepts, unless the caller chose one", async () => {
+    expect((await execute([ok], undefined, {}, "xhigh")).sent.reasoning).toEqual({ effort: "xhigh" });
+    expect((await execute([ok], undefined, {}, "minimal")).sent.reasoning).toEqual({ effort: "low" });
+    const chosen = await execute([ok], undefined, { reasoning_effort: "medium" }, "xhigh");
+    expect(chosen.sent.reasoning).toEqual({ effort: "medium" });
+  });
+
+  it("runs the model version whose benchmark it was scored on", async () => {
+    const catalog: ModelCapabilities[] = [
+      {
+        id: "openai/gpt-6.3-astra",
+        provider: "openai",
+        tier: "large",
+        capabilityScore: 0.73,
+        pricing: { kind: "api", inputPer1M: { known: true, value: 8 }, outputPer1M: { known: true, value: 40 } },
+      },
+    ];
+    const { specs } = resolveRoster(defaultCodexModels, catalog);
+    const { models } = new CodexSubscriptionSource(specs).list();
+    const astra = models.find((m) => m.id === "codex-astra")!;
+    expect(astra.capabilityScore).toBe(0.73);
+    expect((await execute([ok], astra)).sent.model).toBe("gpt-6.3-astra");
+    expect((await execute([ok], codexModel("codex-astra"))).sent.model).toBe("gpt-6-astra");
+  });
+
+  it("reports the tightest quota window and an exhausted account", async () => {
+    const reading = await new CodexAuthUsageSource({
+      readAuth: async () => auth,
+      fetchFn: (async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          rate_limit: {
+            allowed: false,
+            limit_reached: true,
+            primary_window: { used_percent: 5, limit_window_seconds: 18000 },
+            secondary_window: { used_percent: 100, limit_window_seconds: 604800, reset_at: 9 },
+          },
+        }),
+      })) as never,
+    }).read();
+    expect(reading.usage?.remainingFraction).toBe(0);
+    const { capacity } = new CodexSubscriptionSource(
+      defaultCodexModels,
+      { hasBinary: true, hasLogin: true },
+      reading,
+    ).list();
+    expect(capacity["codex-sol"]).toMatchObject({ available: false, unavailableUntilMs: 9000 });
   });
 });
