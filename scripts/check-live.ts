@@ -8,7 +8,7 @@
  */
 import { COMPLEXITIES, route } from "@vepando/switchyard-core";
 import {
-  indexLeaders,
+  indexAnchors,
   OpenRouterSource,
   type CachedCatalog,
 } from "@vepando/switchyard-provider-openrouter";
@@ -23,7 +23,7 @@ const problems: string[] = [];
 if (models.length === 0) problems.push(`no catalog: ${note}`);
 
 const measured = models.filter((m) => m.capabilityScore !== undefined).length;
-console.log(`${models.length} models, ${measured} with a benchmark; leaders ${JSON.stringify(indexLeaders(raw))}`);
+console.log(`${models.length} models, ${measured} with a benchmark; anchors ${JSON.stringify(indexAnchors(raw))}`);
 if (measured < 25) problems.push(`only ${measured} models have a benchmark: did OpenRouter rename its indexes?`);
 
 const byId = new Map(raw.map((m) => [m.id, m.benchmarks?.artificial_analysis]));

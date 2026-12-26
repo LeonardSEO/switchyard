@@ -60,21 +60,23 @@ export function tierFromCapability(score: number | undefined): Tier {
 /**
  * Every threshold in core is calibrated on the original coding index, whose best
  * models scored about 0.80. OpenRouter stopped publishing it (it is null now) and
- * the replacements use other scales, so a score is relative: the best agent model
- * on an index gets 0.80. First published index wins. The numbers are the leaders
- * of December 2026, used when too few models are measured to trust the live one.
+ * the replacements use other scales, so a score is relative to the top of an index:
+ * its third-highest value gets 0.773, which puts today's best at 0.80. Not the
+ * highest: one outstanding new model would then push all others below the harder
+ * levels and take every task. First published index wins. The numbers are the
+ * anchors of December 2026, used when too few models are measured.
  */
-const LEADER_SCORE = 0.8;
+const ANCHOR_SCORE = (0.8 * 58) / 60;
 const MIN_MEASURED = 10;
-const USUAL_LEADERS = { coding_index: 80, coding_agent_index: 60, engineering_index: 70 };
+const USUAL_ANCHORS = { coding_index: 77.33, coding_agent_index: 58, engineering_index: 65 };
 
-type CapabilityIndex = keyof typeof USUAL_LEADERS;
-export type IndexLeaders = Record<CapabilityIndex, number>;
-const CAPABILITY_INDEXES = Object.keys(USUAL_LEADERS) as CapabilityIndex[];
+type CapabilityIndex = keyof typeof USUAL_ANCHORS;
+export type IndexAnchors = Record<CapabilityIndex, number>;
+const CAPABILITY_INDEXES = Object.keys(USUAL_ANCHORS) as CapabilityIndex[];
 
-/** Highest value per index among models that could do agent work. */
-export function indexLeaders(models: OpenRouterModel[]): IndexLeaders {
-  const leaders = { ...USUAL_LEADERS };
+/** Third-highest distinct value per index among models that could do agent work. */
+export function indexAnchors(models: OpenRouterModel[]): IndexAnchors {
+  const anchors = { ...USUAL_ANCHORS };
   const usable = models.filter(
     (m) =>
       m.supported_parameters?.includes("tools") &&
@@ -85,18 +87,19 @@ export function indexLeaders(models: OpenRouterModel[]): IndexLeaders {
     const values = usable
       .map((m) => m.benchmarks?.artificial_analysis?.[index])
       .filter((value): value is number => typeof value === "number" && value > 0);
-    if (values.length >= MIN_MEASURED) leaders[index] = Math.max(...values);
+    const top = [...new Set(values)].sort((a, b) => b - a);
+    if (values.length >= MIN_MEASURED) anchors[index] = top[2] ?? top[0]!;
   }
-  return leaders;
+  return anchors;
 }
 
 function capabilityFrom(
   benchmarks: OpenRouterBenchmarks | undefined,
-  leaders: IndexLeaders,
+  anchors: IndexAnchors,
 ): number | undefined {
   for (const index of CAPABILITY_INDEXES) {
     const value = benchmarks?.artificial_analysis?.[index];
-    if (typeof value === "number") return Math.min(1, (LEADER_SCORE * value) / leaders[index]);
+    if (typeof value === "number") return Math.min(1, (ANCHOR_SCORE * value) / anchors[index]);
   }
   return undefined;
 }
@@ -109,13 +112,13 @@ function parsePricePerMillion(raw: string | undefined): Known<number> {
 }
 
 export function mapOpenRouterCatalog(models: OpenRouterModel[]): ModelCapabilities[] {
-  const leaders = indexLeaders(models);
-  return models.map((model) => mapOpenRouterModel(model, leaders));
+  const anchors = indexAnchors(models);
+  return models.map((model) => mapOpenRouterModel(model, anchors));
 }
 
 export function mapOpenRouterModel(
   raw: OpenRouterModel,
-  leaders: IndexLeaders = USUAL_LEADERS,
+  anchors: IndexAnchors = USUAL_ANCHORS,
 ): ModelCapabilities {
   const params = raw.supported_parameters ?? [];
   const toolCalling = params.includes("tools");
@@ -123,7 +126,7 @@ export function mapOpenRouterModel(
   const reasoning = params.includes("reasoning") || params.includes("include_reasoning");
   const outputModalities = raw.architecture?.output_modalities;
   const textOutput = outputModalities ? outputModalities.includes("text") : undefined;
-  const capabilityScore = capabilityFrom(raw.benchmarks, leaders);
+  const capabilityScore = capabilityFrom(raw.benchmarks, anchors);
 
   const inputPer1M = parsePricePerMillion(raw.pricing?.prompt);
   const outputPer1M = parsePricePerMillion(raw.pricing?.completion);

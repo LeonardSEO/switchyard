@@ -126,7 +126,7 @@ The scorer minimizes:
 expected cost = token cost + probability of failure x cost of failure
 ```
 
-Capability is relative. The best agent model on OpenRouter's published benchmark scores 0.80 and the rest follow in proportion, so a rescaled benchmark does not empty the harder levels. `npm run check:live` shows the current choice per level and fails when a level has no model.
+Capability is relative. Scores follow the third-highest result on OpenRouter's published benchmark, so a rescaled benchmark does not empty the harder levels and one outstanding new model does not take every task. `npm run check:live` shows the current choice per level and fails when a level has no model.
 
 The selected model can therefore change as prices, capabilities, measured reliability, latency, context requirements, or subscription capacity change. Batch-only endpoints are excluded from interactive work. Tool-bearing gateway requests use API models until the Codex execution path can preserve the complete tool protocol safely.
 

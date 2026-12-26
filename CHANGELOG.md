@@ -7,7 +7,7 @@ Notable changes to Switchyard are documented here.
 ### Fixed
 
 - Route `moderate` and harder tasks again. OpenRouter stopped publishing the coding index, which left those levels without a model; capability now comes from the coding agent and engineering indexes.
-- Score capability relative to the best agent model, so a rescaled benchmark no longer empties a level.
+- Score capability relative to the top of the benchmark, so a rescaled benchmark no longer empties a level.
 - Make the OMP marketplace install work. It copied a folder without the built extension; it now installs the published npm package.
 - Follow OMP's current extension contract: stop routing when the user leaves `switchyard/auto`, require tool calling when tools are active, ignore revived subagents, set the effort after the model, and judge only the last run.
 - Match the provider that was priced, never bill subscription work to an API provider, and never leave `switchyard/auto` active on a turn that cannot be routed ([#9](https://github.com/LeonardSEO/switchyard/issues/9)).

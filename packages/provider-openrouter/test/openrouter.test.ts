@@ -176,7 +176,7 @@ describe("audit regressions", () => {
 
   it("scales the replacement indexes onto the calibrated range", () => {
     expect(scored({ coding_index: null, coding_agent_index: 60 }).capabilityScore).toBeCloseTo(0.8);
-    expect(scored({ coding_index: null, engineering_index: 70 }).capabilityScore).toBeCloseTo(0.8);
+    expect(scored({ coding_index: null, engineering_index: 70 }).capabilityScore).toBeCloseTo(0.83);
   });
 
   it("returns a downloaded catalog even when the cache cannot be written", async () => {
@@ -202,7 +202,7 @@ describe("audit regressions", () => {
   });
 });
 
-describe("capability scores relative to the best model", () => {
+describe("capability scores relative to the top of the index", () => {
   const catalog = (scale: number, count = 12): OpenRouterModel[] =>
     Array.from({ length: count }, (_, i) => ({
       id: `a/m${i}`,
@@ -214,20 +214,26 @@ describe("capability scores relative to the best model", () => {
 
   it("keeps the same scores when the whole index is rescaled", () => {
     const now = scores(catalog(1));
-    expect(now[0]).toBeCloseTo(0.8);
+    expect(now[2]).toBeCloseTo(0.773);
     scores(catalog(0.5)).forEach((score, i) => expect(score).toBeCloseTo(now[i]!));
   });
 
   it("does not crown a weak model that is almost alone on an index", () => {
-    expect(scores(catalog(0.5, 2))[0]).toBeCloseTo(0.4);
+    expect(scores(catalog(0.5, 2))[0]).toBeLessThan(0.45);
   });
 
-  it("ignores a leader that cannot do agent work", () => {
-    const chatOnly: OpenRouterModel = {
-      id: "a/chat",
+  it("does not demote every other model when one new leader jumps ahead", () => {
+    const jumped = catalog(1);
+    jumped[0]!.benchmarks!.artificial_analysis!.coding_agent_index = 90;
+    expect(scores(jumped).slice(1)).toEqual(scores(catalog(1)).slice(1));
+  });
+
+  it("ignores models that cannot do agent work", () => {
+    const chatOnly = [98, 99, 100].map((value) => ({
+      id: `a/chat${value}`,
       supported_parameters: [],
-      benchmarks: { artificial_analysis: { coding_agent_index: 100 } },
-    };
-    expect(scores([...catalog(1), chatOnly])[0]).toBeCloseTo(0.8);
+      benchmarks: { artificial_analysis: { coding_agent_index: value } },
+    }));
+    expect(scores([...catalog(1), ...chatOnly])[2]).toBeCloseTo(0.773);
   });
 });
