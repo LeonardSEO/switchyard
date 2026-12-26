@@ -2,7 +2,7 @@
 
 Notable changes to Switchyard are documented here.
 
-## Unreleased
+## 0.4.3 - 2026-12-26
 
 ### Fixed
 
