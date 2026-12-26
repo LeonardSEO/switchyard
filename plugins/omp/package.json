@@ -1,0 +1,16 @@
+{
+  "name": "switchyard-omp-plugin",
+  "version": "0.4.2",
+  "private": true,
+  "description": "Installs the published Switchyard package for the OMP marketplace",
+  "license": "Apache-2.0",
+  "type": "module",
+  "dependencies": {
+    "@vepando/switchyard": "0.4.2"
+  },
+  "omp": {
+    "extensions": [
+      "./index.js"
+    ]
+  }
+}

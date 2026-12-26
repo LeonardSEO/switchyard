@@ -47,7 +47,7 @@ omp plugin marketplace add LeonardSEO/switchyard
 omp plugin install switchyard@switchyard
 ```
 
-Restart OMP or run `/reload-plugins`. OMP's built-in `auto` thinking mode
+Restart OMP or run `/reload`. OMP's built-in `auto` thinking mode
 selects reasoning effort for the current model; Switchyard additionally selects
 the model using capability, price, context, measured outcomes, and optional
 Codex capacity. Switchyard reuses OMP's available OpenRouter credentials and
@@ -63,6 +63,9 @@ SWITCHYARD_ROUTING_SCOPE=selected-model omp
 
 Then assign `switchyard/auto` to the worker roles that should be economically
 routed. Planner, reviewer, prewalk, and other pinned roles remain untouched.
+Do not use `switchyard/auto` as the prewalk target (`prewalk.into`): OMP switches
+models in the middle of a run without telling extensions, so Switchyard cannot
+replace the control model in time.
 
 ### OpenCode
 
@@ -102,7 +105,11 @@ to classify the task kind and complexity through OpenRouter Decisions. Explicit
 caller constraints still win. A malformed, unavailable, or low-confidence Jev
 answer falls back to the existing chat classifier and then to the local keyword
 classifier. Jev only makes the routing decision: it is never selected to execute
-code, call tools, or replace the host agent loop.
+code, call tools, or replace the host agent loop. Set `decisionModel` or
+`SWITCHYARD_DECISION_MODEL` to use another
+[OpenRouter decision model](https://openrouter.ai/api/v1/models?output_modalities=decisions).
+Jev is the default; compare another on your own credit with
+`npm run eval:classifier -- --backend jev --model <id> --heldout --live`.
 
 | Level | Typical work | Reasoning effort |
 |---|---|---|
@@ -110,14 +117,16 @@ code, call tools, or replace the host agent loop.
 | `simple` | focused change in one file | `low` |
 | `moderate` | contained bug or multi-file feature | `medium` |
 | `advanced` | new subsystem or cross-cutting refactor | `high` |
-| `complex` | concurrency, migration, cross-service debugging | `xhigh` |
-| `frontier` | greenfield architecture or core rewrite | `max` |
+| `complex` | concurrency, migration, cross-service debugging | `high` |
+| `frontier` | greenfield architecture or core rewrite | `xhigh` |
 
 The scorer minimizes:
 
 ```text
 expected cost = token cost + probability of failure x cost of failure
 ```
+
+Capability is relative. The best agent model on OpenRouter's published benchmark scores 0.80 and the rest follow in proportion, so a rescaled benchmark does not empty the harder levels. `npm run check:live` shows the current choice per level and fails when a level has no model.
 
 The selected model can therefore change as prices, capabilities, measured reliability, latency, context requirements, or subscription capacity change. Batch-only endpoints are excluded from interactive work. Tool-bearing gateway requests use API models until the Codex execution path can preserve the complete tool protocol safely.
 
@@ -143,6 +152,7 @@ All options are optional.
 | Option | Purpose |
 |---|---|
 | `escalation` | `always` (default), `uncertain`, or `never`; use `never` to keep classification local |
+| `decisionModel` | OpenRouter decision model that classifies tasks; default `~typesafe/jev-latest` |
 | `classifierModel` | Pin the fallback chat-classifier model used when Jev is unavailable or its answer is rejected |
 | `reuseSimilarity` | Control when a previous task classification may be reused; default `0.6` |
 | `projectContext` | Pi: `auto` (default) or `none`; disable repository context while keeping model classification |
@@ -153,9 +163,11 @@ All options are optional.
 | `failureCostByRisk` | Tune the penalty for an unsuccessful attempt at each risk level |
 | `preferPaidCapacityFactor` | Control how much worse subscription capacity may score and still win; default `2` |
 | `SWITCHYARD_PORT` | Gateway port; default `8787` |
-| `SWITCHYARD_ESCALATION` | Gateway equivalent of the `escalation` option |
+| `SWITCHYARD_ESCALATION` | Environment equivalent of the `escalation` option, for Pi, OMP, and the gateway |
+| `SWITCHYARD_PROJECT_CONTEXT` | Pi/OMP equivalent of `projectContext`; set `none` to exclude repository context |
+| `SWITCHYARD_DECISION_MODEL` | Environment equivalent of `decisionModel` |
 | `SWITCHYARD_CLASSIFIER_MODEL` | Gateway equivalent of `classifierModel` |
-| `SWITCHYARD_DECISIONS_BASE_URL` | Optional OpenRouter-compatible Decisions endpoint; the default is OpenRouter's alpha Decisions endpoint |
+| `SWITCHYARD_DECISIONS_BASE_URL` | Optional OpenRouter-compatible Decisions endpoint; the default is OpenRouter's Decisions endpoint |
 | `SWITCHYARD_ROUTING_SCOPE` | Pi/OMP equivalent of `routingScope`; set `selected-model` for opt-in routing |
 
 Pi and OMP record ordinary agent-loop completion as telemetry, not as proof that
@@ -178,6 +190,12 @@ contents or conversation history. Missing manifests or instruction files are
 simply omitted. Context files can contain private project information; review
 them before enabling a remote classifier, use `projectContext: "none"` to
 exclude them, or set `escalation: "never"` to keep all classification local.
+Installed plugins cannot pass options; use `SWITCHYARD_PROJECT_CONTEXT=none` or
+`SWITCHYARD_ESCALATION=never` there.
+
+The classification cache in `~/.switchyard/classifier-cache.json` stores a hash
+of each task, not its text. Entries from older versions, which held the prompt in
+plain text, are erased the first time the cache is written.
 
 Outcome records stay local in `~/.switchyard/outcomes.jsonl`. Project-specific
 learning stores a truncated hash of the project root, never the path itself.
@@ -189,11 +207,10 @@ for the actual completion.
 
 Set `escalation: "never"` to disable model-based classification. Credentials remain in the host or environment and are not written into Switchyard configuration. Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
-OpenRouter Decisions is an alpha API, and `~typesafe/jev-latest` is a moving
-alias. Switchyard validates every returned answer and keeps both chat and local
+`~typesafe/jev-latest` is a moving alias. Switchyard validates every returned answer and keeps both chat and local
 fallbacks; a typed response is not treated as a guarantee that the
 classification is correct. For protocol details, see the
-[OpenRouter Decisions API](https://openrouter.ai/docs/api/api-reference/alphadecisions/submit-a-decisions-questions-and-answers-request),
+[OpenRouter Decisions API](https://openrouter.ai/docs/guides/features/decisions),
 [TypeSafe System One](https://docs.typesafe.ai/concepts/system-one), and
 [TypeSafe primitives](https://docs.typesafe.ai/primitives).
 

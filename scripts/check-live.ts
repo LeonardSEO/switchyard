@@ -4,22 +4,29 @@
  *   npm run check:live
  *
  * Unit tests use fixed fixtures, so they stay green when OpenRouter changes the
- * benchmarks our thresholds are calibrated on. This check does not.
+ * benchmarks our capability scores come from. This check does not.
  */
 import { COMPLEXITIES, route } from "@vepando/switchyard-core";
-import { OpenRouterSource } from "@vepando/switchyard-provider-openrouter";
+import {
+  indexLeaders,
+  OpenRouterSource,
+  type CachedCatalog,
+} from "@vepando/switchyard-provider-openrouter";
 
-const noCache = { read: async () => undefined, write: async () => undefined };
-const { models, note } = await new OpenRouterSource({ cache: noCache }).list(true);
+let raw: CachedCatalog["models"] = [];
+const memory = {
+  read: async () => undefined,
+  write: async (value: CachedCatalog) => void (raw = value.models),
+};
+const { models, note } = await new OpenRouterSource({ cache: memory }).list(true);
 const problems: string[] = [];
 if (models.length === 0) problems.push(`no catalog: ${note}`);
 
-const best = Math.max(0, ...models.map((m) => m.capabilityScore ?? 0));
-console.log(`${models.length} models, best capability ${best.toFixed(2)}`);
-if (best < 0.7 || best > 0.95) {
-  problems.push(`best capability ${best.toFixed(2)} is outside 0.70-0.95: recalibrate CAPABILITY_INDEXES`);
-}
+const measured = models.filter((m) => m.capabilityScore !== undefined).length;
+console.log(`${models.length} models, ${measured} with a benchmark; leaders ${JSON.stringify(indexLeaders(raw))}`);
+if (measured < 25) problems.push(`only ${measured} models have a benchmark: did OpenRouter rename its indexes?`);
 
+const byId = new Map(raw.map((m) => [m.id, m.benchmarks?.artificial_analysis]));
 for (const complexity of COMPLEXITIES) {
   const decision = route({ objective: "live check", requiredTools: ["bash"] }, models, {
     kind: "code-change",
@@ -27,8 +34,14 @@ for (const complexity of COMPLEXITIES) {
     confidence: 1,
     source: "explicit",
   });
-  console.log(`${complexity.padEnd(9)} ${String(decision.ranked.length).padStart(4)} viable  ${decision.model?.id ?? "NONE"}`);
-  if (!decision.model) problems.push(`no viable model for ${complexity}`);
+  const model = decision.model;
+  const aa = model ? byId.get(model.id) : undefined;
+  console.log(
+    `${complexity.padEnd(9)} ${String(decision.ranked.length).padStart(4)} viable  ${model?.id ?? "NONE"}` +
+      `  score ${model?.capabilityScore?.toFixed(3) ?? "unmeasured"}` +
+      `  coding_agent ${aa?.coding_agent_index ?? "-"}  engineering ${aa?.engineering_index ?? "-"}`,
+  );
+  if (!model) problems.push(`no viable model for ${complexity}`);
 }
 
 for (const problem of problems) console.error(`FAIL ${problem}`);

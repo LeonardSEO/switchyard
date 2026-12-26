@@ -71,6 +71,20 @@ function createClassifier(
 }
 
 describe("DecisionClassifier", () => {
+  it.each([
+    ["probabilities", { type: "choice", confidence: 0.9 }],
+    ["confidence", { type: "choice", probabilities: { complex: 0.9 } }],
+  ] as const)("accepts a decision model that omits %s", async (_field, answer) => {
+    const classifier = createClassifier({
+      decide: async (request) =>
+        responseFor(request, { task_complexity: { ...answer, choice: "complex" } }),
+      fallback: throwingClassifier(),
+    });
+    const result = await classifier.classify(task);
+    expect(result).toMatchObject({ complexity: "complex", confidence: 0.9, source: "jev" });
+    expect(result.degraded).toBeUndefined();
+  });
+
   it("uses an accepted Jev decision for missing task fields", async () => {
     const requests: DecisionRequest[] = [];
     const classifier = new DecisionClassifier({

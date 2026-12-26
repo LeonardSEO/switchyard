@@ -7,6 +7,8 @@ export interface ClassifierEvalOptions {
   heldout: boolean;
   live: boolean;
   forceAll: boolean;
+  /** Decision model to compare; defaults to the one Switchyard uses. */
+  model?: string;
 }
 
 export const CLASSIFIER_EVAL_SCHEMA_VERSION = 2;
@@ -18,7 +20,13 @@ export function parseClassifierEvalArgs(args: string[]): ClassifierEvalOptions {
   if (backendIndex >= 0 && !isBackend(value)) {
     throw new Error("--backend must be one of: jev, chat, keyword");
   }
+  const modelIndex = args.indexOf("--model");
+  const model = modelIndex >= 0 ? args[modelIndex + 1] : undefined;
+  if (modelIndex >= 0 && (!model || model.startsWith("--"))) {
+    throw new Error("--model needs an OpenRouter decision model id");
+  }
   return {
+    ...(model ? { model } : {}),
     backend: isBackend(value) ? value : live ? "jev" : "chat",
     heldout: args.includes("--heldout"),
     live,

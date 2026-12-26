@@ -12,7 +12,7 @@
     {
       "name": "switchyard",
       "description": "Route each OMP task to a capable, cost-effective model using live pricing, reliability, context, and optional Codex capacity",
-      "source": "./packages/adapter-pi",
+      "source": "./plugins/omp",
       "version": "0.4.2",
       "author": {
         "name": "LeonardSEO"

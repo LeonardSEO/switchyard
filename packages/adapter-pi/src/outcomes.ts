@@ -135,8 +135,10 @@ export function judgeRun(messages: unknown[]): boolean {
 /** Classify transport/agent-loop completion without claiming code correctness. */
 export function judgeRunStatus(messages: unknown[]): OutcomeStatus {
   if (!Array.isArray(messages) || messages.length === 0) return "failed";
+  // OMP passes the whole session, so an old error must not judge this run.
+  const lastUser = messages.map((m) => (m as { role?: string })?.role).lastIndexOf("user");
   let hasAssistantMessage = false;
-  for (const message of messages) {
+  for (const message of messages.slice(lastUser + 1)) {
     const m = message as { role?: string; stopReason?: string; errorMessage?: string };
     if (m.role !== "assistant") continue;
     hasAssistantMessage = true;

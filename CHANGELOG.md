@@ -2,6 +2,30 @@
 
 Notable changes to Switchyard are documented here.
 
+## Unreleased
+
+### Fixed
+
+- Route `moderate` and harder tasks again. OpenRouter stopped publishing the coding index, which left those levels without a model; capability now comes from the coding agent and engineering indexes.
+- Score capability relative to the best agent model, so a rescaled benchmark no longer empties a level.
+- Make the OMP marketplace install work. It copied a folder without the built extension; it now installs the published npm package.
+- Follow OMP's current extension contract: stop routing when the user leaves `switchyard/auto`, require tool calling when tools are active, ignore revived subagents, set the effort after the model, and judge only the last run.
+- Match the provider that was priced, never bill subscription work to an API provider, and never leave `switchyard/auto` active on a turn that cannot be routed ([#9](https://github.com/LeonardSEO/switchyard/issues/9)).
+- Run Codex Astra under its real model name, pass the reasoning effort to Codex, treat a failed or empty Codex response as a failure, and read the tightest quota window.
+- Stop aborted runs and account errors from lowering a model's score.
+- Add timeouts to catalog, usage, and decision requests, and keep a downloaded catalog when its cache cannot be written.
+
+### Added
+
+- `decisionModel` / `SWITCHYARD_DECISION_MODEL` to choose another OpenRouter decision model, and `--model` in the classifier evaluation.
+- `SWITCHYARD_ESCALATION` for Pi and OMP, and `SWITCHYARD_PROJECT_CONTEXT`.
+- `npm run check:live`, plus a daily workflow, to check every level against the live catalog.
+
+### Security
+
+- The gateway refuses requests from web pages and foreign host names, and limits the request body to 64 MiB. Tunnels must rewrite the `Host` header.
+- Classification cache keys are hashed; plain-text prompts from older versions are erased.
+
 ## 0.4.2 - 2026-09-21
 
 ### Fixed

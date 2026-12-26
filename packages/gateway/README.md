@@ -1,11 +1,11 @@
-# @vepando/switchyard-gateway
+# Switchyard gateway
 
 OpenAI-compatible endpoint that routes each request to the right model. Works
 with OpenCode (custom provider), Cursor, Cline, aider, or plain curl — anything
 that speaks the OpenAI API.
 
 ```bash
-OPENROUTER_API_KEY=... npx @vepando/switchyard-gateway   # http://127.0.0.1:8787/v1
+OPENROUTER_API_KEY=... npx @vepando/switchyard   # http://127.0.0.1:8787/v1
 ```
 
 Point your tool at that URL and select model `switchyard/auto`.
@@ -18,12 +18,12 @@ Classification escalation: `SWITCHYARD_ESCALATION` (`always` default,
 
 1. The last user message becomes the objective — nothing else leaves your
    machine, and it is capped at 4000 characters.
-2. It is classified into one of six rungs (trivial → frontier) by a cheap model,
-   cached, with a deterministic offline fallback.
+2. It is classified into one of six rungs (trivial → frontier) by a decision
+   model, cached, with a chat model and an offline classifier as fallbacks.
 3. It is routed across the live OpenRouter catalog (and Codex subscription
    capacity when available).
-4. The request is forwarded upstream with only the model changed — tools,
-   schemas and history pass through untouched.
+4. The request is forwarded upstream with the routed model and, unless you set
+   one, its reasoning effort. Tools, schemas and history pass through untouched.
 
 Decisions come back on the response:
 
@@ -34,6 +34,12 @@ x-switchyard-complexity: trivial
 
 `?explain=1` returns the decision as JSON without executing it. `/healthz`
 reports catalog freshness. `/v1/models` lists the pool.
+
+## Who may call it
+
+The gateway spends your credit without asking for a key, so it refuses requests
+from web pages and requests addressed to a host name other than this machine.
+Behind a tunnel or reverse proxy, rewrite the `Host` header to `127.0.0.1:8787`.
 
 ## Subscription capacity
 

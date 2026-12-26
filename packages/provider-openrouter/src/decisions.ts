@@ -7,7 +7,12 @@ import {
 
 export const OPENROUTER_JEV_LATEST = "~typesafe/jev-latest";
 
-const DEFAULT_DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions";
+/** Any model with output modality `decisions` works; Jev is the one we evaluated. */
+export function defaultDecisionModel(env = process.env): string {
+  return env.SWITCHYARD_DECISION_MODEL?.trim() || OPENROUTER_JEV_LATEST;
+}
+
+const DEFAULT_DECISIONS_URL = "https://openrouter.ai/api/v1/decisions";
 
 export interface ResolvedOpenRouterAuth {
   apiKey?: string;
@@ -108,7 +113,7 @@ function deriveDecisionsUrl(baseUrl: string | undefined): string | undefined {
   if (!baseUrl) return undefined;
   const normalized = baseUrl.replace(/\/$/, "");
   if (!normalized.endsWith("/api/v1")) return undefined;
-  return `${normalized.slice(0, -"/api/v1".length)}/api/alpha/decisions`;
+  return `${normalized}/decisions`;
 }
 
 function parseDecisionResponse(value: unknown): DecisionResponse {

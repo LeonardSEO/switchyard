@@ -11,6 +11,8 @@ interface PackageManifest {
   bin?: Record<string, string>;
   pi?: ExtensionManifest;
   omp?: ExtensionManifest;
+  version?: string;
+  dependencies?: Record<string, string>;
 }
 
 interface MarketplaceManifest {
@@ -38,14 +40,20 @@ describe("coding-agent package manifests", () => {
     const plugin = marketplace.plugins?.find((entry) => entry.name === "switchyard");
 
     expect(marketplace.name).toBe("switchyard");
-    expect(plugin?.source).toBe("./packages/adapter-pi");
-    expect(plugin?.version).toBe(manifestVersion(repositoryRoot));
+    const version = manifestVersion(repositoryRoot);
+    expect(plugin?.version).toBe(version);
 
+    // OMP copies the source folder without building it, so everything the entry
+    // needs must be committed or come from the published package.
+    const pluginRoot = resolve(repositoryRoot, plugin!.source!);
     const pluginManifest = JSON.parse(
-      readFileSync(resolve(repositoryRoot, plugin!.source!, "package.json"), "utf8"),
+      readFileSync(resolve(pluginRoot, "package.json"), "utf8"),
     ) as PackageManifest;
-    expect(pluginManifest.name).toBe("@vepando/switchyard");
-    expect(pluginManifest.omp?.extensions).toEqual(["./extensions"]);
+    expect(pluginManifest.version).toBe(version);
+    expect(pluginManifest.dependencies).toEqual({ [manifest.name!]: version });
+    const entry = readFileSync(resolve(pluginRoot, pluginManifest.omp!.extensions![0]!), "utf8");
+    expect(entry).toContain('from "@vepando/switchyard/pi"');
+    expect(entry).not.toContain("dist/");
   });
 
   it("publishes an executable gateway binary", () => {

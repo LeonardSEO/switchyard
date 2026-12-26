@@ -59,20 +59,44 @@ export function tierFromCapability(score: number | undefined): Tier {
 
 /**
  * Every threshold in core is calibrated on the original coding index, whose best
- * models scored about 0.80. OpenRouter stopped publishing it (it is null now), so
- * the replacements are scaled to put their current leaders (60 and 70) at 0.80.
- * First published index wins. `npm run check:live` fails when this drifts.
+ * models scored about 0.80. OpenRouter stopped publishing it (it is null now) and
+ * the replacements use other scales, so a score is relative: the best agent model
+ * on an index gets 0.80. First published index wins. The numbers are the leaders
+ * of December 2026, used when too few models are measured to trust the live one.
  */
-const CAPABILITY_INDEXES = [
-  ["coding_index", 100],
-  ["coding_agent_index", 75],
-  ["engineering_index", 87.5],
-] as const;
+const LEADER_SCORE = 0.8;
+const MIN_MEASURED = 10;
+const USUAL_LEADERS = { coding_index: 80, coding_agent_index: 60, engineering_index: 70 };
 
-function capabilityFrom(benchmarks: OpenRouterBenchmarks | undefined): number | undefined {
-  for (const [index, scale] of CAPABILITY_INDEXES) {
+type CapabilityIndex = keyof typeof USUAL_LEADERS;
+export type IndexLeaders = Record<CapabilityIndex, number>;
+const CAPABILITY_INDEXES = Object.keys(USUAL_LEADERS) as CapabilityIndex[];
+
+/** Highest value per index among models that could do agent work. */
+export function indexLeaders(models: OpenRouterModel[]): IndexLeaders {
+  const leaders = { ...USUAL_LEADERS };
+  const usable = models.filter(
+    (m) =>
+      m.supported_parameters?.includes("tools") &&
+      m.architecture?.output_modalities?.includes("text") !== false &&
+      !m.id.endsWith(":batch"),
+  );
+  for (const index of CAPABILITY_INDEXES) {
+    const values = usable
+      .map((m) => m.benchmarks?.artificial_analysis?.[index])
+      .filter((value): value is number => typeof value === "number" && value > 0);
+    if (values.length >= MIN_MEASURED) leaders[index] = Math.max(...values);
+  }
+  return leaders;
+}
+
+function capabilityFrom(
+  benchmarks: OpenRouterBenchmarks | undefined,
+  leaders: IndexLeaders,
+): number | undefined {
+  for (const index of CAPABILITY_INDEXES) {
     const value = benchmarks?.artificial_analysis?.[index];
-    if (typeof value === "number") return Math.min(1, value / scale);
+    if (typeof value === "number") return Math.min(1, (LEADER_SCORE * value) / leaders[index]);
   }
   return undefined;
 }
@@ -84,14 +108,22 @@ function parsePricePerMillion(raw: string | undefined): Known<number> {
   return known(n * 1_000_000);
 }
 
-export function mapOpenRouterModel(raw: OpenRouterModel): ModelCapabilities {
+export function mapOpenRouterCatalog(models: OpenRouterModel[]): ModelCapabilities[] {
+  const leaders = indexLeaders(models);
+  return models.map((model) => mapOpenRouterModel(model, leaders));
+}
+
+export function mapOpenRouterModel(
+  raw: OpenRouterModel,
+  leaders: IndexLeaders = USUAL_LEADERS,
+): ModelCapabilities {
   const params = raw.supported_parameters ?? [];
   const toolCalling = params.includes("tools");
   const structuredOutput = params.includes("structured_outputs") || params.includes("response_format");
   const reasoning = params.includes("reasoning") || params.includes("include_reasoning");
   const outputModalities = raw.architecture?.output_modalities;
   const textOutput = outputModalities ? outputModalities.includes("text") : undefined;
-  const capabilityScore = capabilityFrom(raw.benchmarks);
+  const capabilityScore = capabilityFrom(raw.benchmarks, leaders);
 
   const inputPer1M = parsePricePerMillion(raw.pricing?.prompt);
   const outputPer1M = parsePricePerMillion(raw.pricing?.completion);
@@ -223,7 +255,7 @@ export class OpenRouterSource implements ModelSource {
     if (cached && fresh && !force) {
       return {
         source: this.id,
-        models: cached.models.map(mapOpenRouterModel),
+        models: mapOpenRouterCatalog(cached.models),
         fetchedAt: cached.fetchedAt,
         stale: false,
       };
@@ -242,7 +274,7 @@ export class OpenRouterSource implements ModelSource {
         await this.store({ ...cached, fetchedAt: Date.now() });
         return {
           source: this.id,
-          models: cached.models.map(mapOpenRouterModel),
+          models: mapOpenRouterCatalog(cached.models),
           fetchedAt: Date.now(),
           stale: false,
           note: "304 not modified",
@@ -258,12 +290,12 @@ export class OpenRouterSource implements ModelSource {
         etag: res.headers.get("etag") ?? cached?.etag,
         models,
       });
-      return { source: this.id, models: models.map(mapOpenRouterModel), fetchedAt: Date.now(), stale: false };
+      return { source: this.id, models: mapOpenRouterCatalog(models), fetchedAt: Date.now(), stale: false };
     } catch (err) {
       if (cached) {
         return {
           source: this.id,
-          models: cached.models.map(mapOpenRouterModel),
+          models: mapOpenRouterCatalog(cached.models),
           fetchedAt: cached.fetchedAt,
           stale: true,
           note: `refresh failed (${(err as Error).message}); serving cached catalog`,

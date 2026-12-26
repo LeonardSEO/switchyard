@@ -57,6 +57,9 @@ export interface PiContextFileLike {
 
 export interface PiBeforeAgentStartEventLike {
   prompt?: string;
+  /** OMP only: "revive" announces a woken subagent and carries no task. */
+  reason?: "prompt" | "revive";
+  /** Pi only; OMP exposes the tools through getActiveTools() instead. */
   systemPromptOptions?: {
     cwd?: string;
     contextFiles?: PiContextFileLike[];
@@ -74,7 +77,8 @@ export interface PiApiLike {
   on(event: string, handler: (event: any, ctx: PiContextLike) => unknown): void;
   setModel(model: PiModelLike): Promise<boolean> | boolean;
   setThinkingLevel(level: string): void | Promise<void>;
-  getThinkingLevel?(): string;
+  getThinkingLevel?(): string | undefined;
+  getActiveTools?(): string[];
   registerCommand?(name: string, command: PiCommandLike): void;
   registerProvider?(name: string, config: PiProviderConfigLike): void;
 }

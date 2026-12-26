@@ -57,7 +57,7 @@ describe("OpenRouter Decisions transport", () => {
     const result = await decide(oneQuestionRequest());
 
     expect(fetchFn).toHaveBeenCalledWith(
-      "https://openrouter.ai/api/alpha/decisions",
+      "https://openrouter.ai/api/v1/decisions",
       expect.objectContaining({ method: "POST" }),
     );
     const init = fetchFn.mock.calls[0]?.[1] as RequestInit;
@@ -114,7 +114,7 @@ describe("OpenRouter Decisions transport", () => {
     })(oneQuestionRequest());
 
     expect(fetchFn.mock.calls[0]?.[0]).toBe(
-      "https://proxy.example.test/api/alpha/decisions",
+      "https://proxy.example.test/api/v1/decisions",
     );
     const headers = fetchFn.mock.calls[0]?.[1]?.headers as Record<string, string>;
     expect(headers.authorization).toBe("Bearer resolved-key");
@@ -147,7 +147,7 @@ describe("OpenRouter Decisions transport", () => {
     })(oneQuestionRequest());
 
     expect(fetchFn.mock.calls[0]?.[0]).toBe(
-      "https://openrouter-proxy.test/api/alpha/decisions",
+      "https://openrouter-proxy.test/api/v1/decisions",
     );
   });
 
@@ -163,7 +163,7 @@ describe("OpenRouter Decisions transport", () => {
     })(oneQuestionRequest());
 
     expect(fetchFn.mock.calls[0]?.[0]).toBe(
-      "https://openrouter.ai/api/alpha/decisions",
+      "https://openrouter.ai/api/v1/decisions",
     );
   });
 

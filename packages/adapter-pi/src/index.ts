@@ -20,7 +20,7 @@ import {
 } from "@vepando/switchyard-core";
 import {
   createOpenRouterDecision,
-  OPENROUTER_JEV_LATEST,
+  defaultDecisionModel,
 } from "@vepando/switchyard-provider-openrouter";
 import { createHash, randomUUID } from "node:crypto";
 import type { Snapshot } from "@vepando/switchyard-catalog";
@@ -76,6 +76,8 @@ export interface AdapterOptions
    * want selection moving away from it.
    */
   classifierModel?: string;
+  /** OpenRouter Decisions model that classifies tasks; also SWITCHYARD_DECISION_MODEL. */
+  decisionModel?: string;
   /** Tell the user what was chosen. Off in tests. */
   quiet?: boolean;
   /**
@@ -152,6 +154,8 @@ export function createExtension(opts: AdapterOptions = {}) {
     let applyingDecision = false;
     let selectedAutoModel: PiModelLike | undefined;
     let lastTarget: PiModelLike | undefined;
+    // What stands in for `switchyard/auto` until agent_end puts it back.
+    let standIn: PiModelLike | undefined;
     let agentRunning = false;
     let latestEvent: PiBeforeAgentStartEventLike | undefined;
     let latestContext: PiContextLike | undefined;
@@ -349,7 +353,7 @@ export function createExtension(opts: AdapterOptions = {}) {
         })();
       }
       classifier ??= new DecisionClassifier({
-        model: OPENROUTER_JEV_LATEST,
+        model: opts.decisionModel ?? defaultDecisionModel(),
         decide: createOpenRouterDecision({
           resolveAuth: () => resolvePiOpenRouterAuth(ctx),
         }),
@@ -380,6 +384,9 @@ export function createExtension(opts: AdapterOptions = {}) {
         if (isSwitchyardAuto(ctx.model)) {
           selectedRoutingActive = true;
           selectedAutoModel = ctx.model;
+        } else if (ctx.model && !agentRunning && !sameModel(ctx.model, standIn)) {
+          // OMP has no model_select event, so a manual switch away shows up here.
+          selectedRoutingActive = false;
         }
         if (!selectedRoutingActive) return;
       }
@@ -409,7 +416,9 @@ export function createExtension(opts: AdapterOptions = {}) {
     const setModel = async (model: PiModelLike): Promise<boolean> => {
       try {
         applyingDecision = true;
-        return await pi.setModel(model);
+        const changed = await pi.setModel(model);
+        if (changed) standIn = isSwitchyardAuto(model) ? undefined : model;
+        return changed;
       } catch {
         return false;
       } finally {
@@ -462,7 +471,7 @@ export function createExtension(opts: AdapterOptions = {}) {
       if (routable.length === 0) return false;
 
       const hostContextTokens = ctx.getContextUsage?.().tokens ?? undefined;
-      const hostTools = event.systemPromptOptions?.selectedTools;
+      const hostTools = event.systemPromptOptions?.selectedTools ?? pi.getActiveTools?.();
       const supplied = await Promise.resolve(opts.buildTaskSpec?.(event, ctx)).catch(() => ({}));
       const task: TaskSpec = {
         ...(hostContextTokens === undefined ? {} : { contextTokens: hostContextTokens }),
@@ -545,15 +554,15 @@ export function createExtension(opts: AdapterOptions = {}) {
         projectScope: task.projectScope,
       };
 
-      try {
-        await pi.setThinkingLevel(decision.effort);
-      } catch {
-        pending = undefined;
-        return false;
-      }
       if (!(await setModel(target))) {
         pending = undefined;
         return false;
+      }
+      // After the model: hosts clamp the level to what the active model supports.
+      try {
+        await pi.setThinkingLevel(decision.effort);
+      } catch {
+        // The routed model still runs, at the host's own level.
       }
       lastTarget = target;
 
@@ -569,6 +578,7 @@ export function createExtension(opts: AdapterOptions = {}) {
     };
 
     pi.on("before_agent_start", async (event: PiBeforeAgentStartEventLike, ctx: PiContextLike) => {
+      if (event?.reason === "revive") return;
       latestEvent = event;
       latestContext = ctx;
       await routeTurn(event, ctx);
@@ -612,6 +622,10 @@ export function createExtension(opts: AdapterOptions = {}) {
       }
     });
   };
+}
+
+function sameModel(a: PiModelLike, b: PiModelLike | undefined): boolean {
+  return a.provider === b?.provider && a.id === b.id;
 }
 
 function isSwitchyardAuto(model: PiModelLike | undefined): boolean {

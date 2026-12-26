@@ -26,8 +26,9 @@ export type DecisionRequest = {
 export type DecisionChoiceAnswer = {
   type: "choice";
   choice: string;
-  probabilities: Record<string, number>;
-  confidence: number;
+  /** Some decision models leave out one of these two. */
+  probabilities?: Record<string, number>;
+  confidence?: number;
 };
 
 export type DecisionResponse = {
@@ -240,13 +241,13 @@ function validateResponse(
     const answer = response.answers?.task_kind;
     if (!isValidAnswer(answer, KINDS)) return undefined;
     kind = answer.choice;
-    confidences.push(answer.confidence);
+    confidences.push(confidenceOf(answer)!);
   }
   if (request.questions.task_complexity) {
     const answer = response.answers?.task_complexity;
     if (!isValidAnswer(answer, COMPLEXITIES)) return undefined;
     complexity = answer.choice;
-    confidences.push(answer.confidence);
+    confidences.push(confidenceOf(answer)!);
   }
   if (confidences.length === 0) return undefined;
   return { kind, complexity, confidence: Math.min(...confidences) };
@@ -260,20 +261,25 @@ function isValidAnswer<T extends string>(
     !answer ||
     answer.type !== "choice" ||
     !allowed.includes(answer.choice as T) ||
-    !isProbability(answer.confidence) ||
-    !answer.probabilities ||
-    typeof answer.probabilities !== "object" ||
-    Array.isArray(answer.probabilities)
+    !isProbability(confidenceOf(answer)) ||
+    (answer.probabilities !== undefined &&
+      (answer.probabilities === null ||
+        typeof answer.probabilities !== "object" ||
+        Array.isArray(answer.probabilities)))
   ) {
     return false;
   }
-  return Object.entries(answer.probabilities).every(
+  return Object.entries(answer.probabilities ?? {}).every(
     ([key, value]) => allowed.includes(key as T) && isProbability(value),
   );
 }
 
-function isProbability(value: number): boolean {
-  return Number.isFinite(value) && value >= 0 && value <= 1;
+function confidenceOf(answer: DecisionChoiceAnswer): number | undefined {
+  return answer.confidence ?? answer.probabilities?.[answer.choice];
+}
+
+function isProbability(value: number | undefined): value is number {
+  return value !== undefined && Number.isFinite(value) && value >= 0 && value <= 1;
 }
 
 function isValidCost(value: number | undefined): value is number {

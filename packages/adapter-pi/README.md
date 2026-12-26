@@ -38,7 +38,7 @@ omp plugin marketplace add LeonardSEO/switchyard
 omp plugin install switchyard@switchyard
 ```
 
-Restart OMP or run `/reload-plugins`. OMP's built-in `auto` thinking mode
+Restart OMP or run `/reload`. OMP's built-in `auto` thinking mode
 selects reasoning effort for the current model. Switchyard additionally selects
 the model using capability, price, context, measured outcomes, and optional
 Codex capacity. It reuses OMP's available OpenRouter credentials and compatible
@@ -81,8 +81,8 @@ Switchyard does not route three examples to three fixed models. It classifies wo
 | `simple` | focused one-file change | `low` |
 | `moderate` | contained bug or multi-file feature | `medium` |
 | `advanced` | subsystem or cross-cutting refactor | `high` |
-| `complex` | concurrency, migration, cross-service debugging | `xhigh` |
-| `frontier` | greenfield architecture or core rewrite | `max` |
+| `complex` | concurrency, migration, cross-service debugging | `high` |
+| `frontier` | greenfield architecture or core rewrite | `xhigh` |
 
 ```text
 expected cost = token cost + probability of failure x cost of failure
@@ -102,7 +102,8 @@ shallow file tree, safe manifest metadata, and Pi-loaded project context such as
 `AGENTS.md`; it does not include source-file contents or conversation history.
 Because context files can contain private project information, review them
 before using a remote classifier. Set `projectContext: "none"` to classify only
-the objective, or `escalation: "never"` to keep classification local. The chosen
+the objective, or `escalation: "never"` to keep classification local. Installed
+plugins use `SWITCHYARD_PROJECT_CONTEXT=none` and `SWITCHYARD_ESCALATION=never`. The chosen
 execution provider still receives the messages and tool data sent by the client
 for the actual completion.
 

@@ -17,10 +17,10 @@ The workflow uses OpenID Connect and `id-token: write`; it does not require a lo
 
 ## Publish a release
 
-1. Update the root version and `packages/adapter-pi/package.json` to the same new version.
-2. Run `npm run typecheck`, `npm test`, `npm run build`, and `npm run pack:check`.
+1. Update the version in the root `package.json`, `packages/adapter-pi/package.json`, `plugins/omp/package.json` (also its `@vepando/switchyard` dependency), and `.omp-plugin/marketplace.json`. A test fails when the OMP plugin differs from the root version.
+2. Run `npm run build`, `npm run typecheck`, `npm test`, `npm run check:live`, and `npm run pack:check`.
 3. Merge the release commit to `main`.
-4. Create a GitHub Release targeting that commit with tag `vX.Y.Z`.
+4. Create a GitHub Release targeting that commit with tag `vX.Y.Z` right away: the OMP marketplace reads `main` and cannot install the new version until npm has it.
 
 Publishing the GitHub Release triggers npm publishing. The workflow stops if the Git tag does not exactly match the public package version, preventing a lower or unrelated tag from publishing a newer commit.
 

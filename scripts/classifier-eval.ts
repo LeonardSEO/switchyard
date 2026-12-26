@@ -4,6 +4,7 @@
  *   npm run eval:classifier -- --backend keyword --heldout
  *   npm run eval:classifier -- --backend chat --heldout --live
  *   npm run eval:classifier -- --backend jev --heldout --live
+ *   npm run eval:classifier -- --backend jev --model liquid/d1.3 --heldout --live
  *
  * Without --live, remote backends replay cached responses and never use the
  * network. Live runs are billable and require an OpenRouter credential.
@@ -29,7 +30,7 @@ import {
 import {
   createOpenRouterCompletion,
   createOpenRouterDecision,
-  OPENROUTER_JEV_LATEST,
+  defaultDecisionModel,
   OpenRouterSource,
 } from "@vepando/switchyard-provider-openrouter";
 import {
@@ -174,7 +175,7 @@ async function buildClassifier(backend: ClassifierEvalBackend): Promise<Classifi
   };
 
   return new DecisionClassifier({
-    model: OPENROUTER_JEV_LATEST,
+    model: options.model ?? defaultDecisionModel(),
     decide,
     fallback: chat,
     escalation: "always",

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  mapOpenRouterCatalog,
   mapOpenRouterModel,
   OpenRouterSource,
   tierFromCapability,
@@ -198,5 +199,35 @@ describe("audit regressions", () => {
     });
     expect((await src.list()).models).toHaveLength(1);
     expect(cache.value?.models).toHaveLength(1);
+  });
+});
+
+describe("capability scores relative to the best model", () => {
+  const catalog = (scale: number, count = 12): OpenRouterModel[] =>
+    Array.from({ length: count }, (_, i) => ({
+      id: `a/m${i}`,
+      supported_parameters: ["tools"],
+      benchmarks: { artificial_analysis: { coding_agent_index: (60 - i * 3) * scale } },
+    }));
+  const scores = (models: OpenRouterModel[]) =>
+    mapOpenRouterCatalog(models).map((m) => m.capabilityScore!);
+
+  it("keeps the same scores when the whole index is rescaled", () => {
+    const now = scores(catalog(1));
+    expect(now[0]).toBeCloseTo(0.8);
+    scores(catalog(0.5)).forEach((score, i) => expect(score).toBeCloseTo(now[i]!));
+  });
+
+  it("does not crown a weak model that is almost alone on an index", () => {
+    expect(scores(catalog(0.5, 2))[0]).toBeCloseTo(0.4);
+  });
+
+  it("ignores a leader that cannot do agent work", () => {
+    const chatOnly: OpenRouterModel = {
+      id: "a/chat",
+      supported_parameters: [],
+      benchmarks: { artificial_analysis: { coding_agent_index: 100 } },
+    };
+    expect(scores([...catalog(1), chatOnly])[0]).toBeCloseTo(0.8);
   });
 });

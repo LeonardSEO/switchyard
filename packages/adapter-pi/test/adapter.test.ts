@@ -580,7 +580,7 @@ describe("pi adapter", () => {
     expect(ctx.model).toEqual(auto);
   });
 
-  it("routes an OMP prewalk handoff into the auto role during an active run", async () => {
+  it("routes a Pi switch to the auto model during an active run", async () => {
     const pinned = { id: "gpt-5.6-sol", provider: "openai-codex", name: "Sol" };
     const auto = { id: "auto", provider: "switchyard", name: "Switchyard Auto" };
     const { pi, ctx, handlers, calls } = fakePi(available);
@@ -647,7 +647,7 @@ describe("Jev-first classification", () => {
         headers: init?.headers as Record<string, string>,
         body: String(init?.body),
       });
-      if (String(url).endsWith("/api/alpha/decisions")) {
+      if (String(url).endsWith("/api/v1/decisions")) {
         return validJevResponse("code-change", "moderate", 0.88);
       }
       throw new Error(`unexpected fallback request: ${url}`);
@@ -660,7 +660,7 @@ describe("Jev-first classification", () => {
     }
 
     expect(requests).toHaveLength(1);
-    expect(requests[0]?.url).toBe("https://openrouter.ai/api/alpha/decisions");
+    expect(requests[0]?.url).toBe("https://openrouter.ai/api/v1/decisions");
     expect(requests[0]?.headers.authorization).toBe("Bearer pi-key");
     expect(JSON.parse(requests[0]?.body ?? "{}").model).toBe("~typesafe/jev-latest");
   });
@@ -671,7 +671,7 @@ describe("Jev-first classification", () => {
     const bodies: unknown[] = [];
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
       bodies.push(JSON.parse(String(init?.body)));
-      if (String(url).endsWith("/api/alpha/decisions")) {
+      if (String(url).endsWith("/api/v1/decisions")) {
         return new Response("", { status: 503 });
       }
       return validChatResponse();
@@ -1217,5 +1217,89 @@ describe("audit regressions", () => {
     writeFileSync(file, JSON.stringify({ "v1|none||secret project": answer, [key]: answer }));
     expect(Object.keys(await loadCache(file))).toEqual([key]);
     expect(readFileSync(file, "utf8")).not.toContain("secret");
+  });
+});
+
+describe("OMP host contract", () => {
+  const auto = { id: "auto", provider: "switchyard", name: "Switchyard Auto" };
+  const registry = [cheap, sol].map((m) => ({
+    id: m === sol ? "gpt-5.6-sol" : m.id,
+    provider: m === sol ? "openai-codex" : "openrouter",
+    name: m === sol ? "Sol" : undefined,
+  }));
+  const options = () => ({
+    escalation: "never" as const,
+    outcomeFile: tempFile(),
+    cacheFile: tempFile(),
+    latencyFile: tempFile(),
+    failureFile: tempFile(),
+    quiet: true,
+  });
+
+  it("stops routing once the user leaves the auto model, without a model_select event", async () => {
+    const { pi, ctx, handlers, calls } = fakePi([auto, ...registry]);
+    ctx.model = auto;
+    createExtension({
+      ...options(),
+      loadSnapshot: async () => snapshotOf([cheap, sol]),
+      routingScope: "selected-model",
+    })(pi);
+    await handlers.before_agent_start!({ prompt: "rename a variable" }, ctx);
+    // A retried or steered submission sees the routed model, not auto.
+    await handlers.before_agent_start!({ prompt: "rename a variable" }, ctx);
+    await handlers.agent_end!({ messages: [{ role: "assistant", stopReason: "stop" }] }, ctx);
+    expect(ctx.model).toEqual(auto);
+
+    const pinned = { id: "someone/pinned", provider: "openrouter" };
+    ctx.model = pinned;
+    await handlers.before_agent_start!({ prompt: "rename another variable" }, ctx);
+    await handlers.agent_end!({ messages: [{ role: "assistant", stopReason: "stop" }] }, ctx);
+    expect(ctx.model).toEqual(pinned);
+    expect(calls.models.filter((id) => id === "auto")).toHaveLength(1);
+  });
+
+  it("ignores a revived subagent", async () => {
+    const { pi, ctx, handlers, calls } = fakePi([auto, ...registry]);
+    ctx.model = auto;
+    createExtension({
+      ...options(),
+      loadSnapshot: async () => snapshotOf([cheap]),
+      routingScope: "selected-model",
+    })(pi);
+    await handlers.before_agent_start!({ prompt: "", reason: "revive" }, ctx);
+    expect(calls.models).toEqual([]);
+  });
+
+  it("requires tool calling when only getActiveTools reports the tools", async () => {
+    const noTools = { ...cheap, id: "cheap/no-tools", capabilities: { toolCalling: false } };
+    const withTools = { ...sol, id: "api/tools", pricing: cheap.pricing, capabilities: { toolCalling: true } };
+    const { pi, ctx, handlers, calls } = fakePi(
+      [noTools, withTools].map((m) => ({ id: m.id, provider: "openrouter" })),
+    );
+    pi.getActiveTools = () => ["bash"];
+    createExtension({ ...options(), loadSnapshot: async () => snapshotOf([noTools, withTools]) })(pi);
+    await handlers.before_agent_start!({ prompt: "rename a variable" }, ctx);
+    expect(calls.model).toBe("api/tools");
+  });
+
+  it("sets the effort after the model, so the old model cannot clamp it", async () => {
+    const { pi, ctx, handlers } = fakePi(registry);
+    const order: string[] = [];
+    const setModel = pi.setModel;
+    pi.setModel = (model) => (order.push("model"), setModel(model));
+    pi.setThinkingLevel = () => void order.push("effort");
+    createExtension({ ...options(), loadSnapshot: async () => snapshotOf([cheap]) })(pi);
+    await handlers.before_agent_start!({ prompt: "rename a variable" }, ctx);
+    expect(order).toEqual(["model", "effort"]);
+  });
+
+  it("judges only the last run when the host passes the whole session", () => {
+    const earlier = [
+      { role: "user" },
+      { role: "assistant", stopReason: "aborted", errorMessage: "Request was aborted" },
+    ];
+    const run = [{ role: "user" }, { role: "assistant", stopReason: "stop" }];
+    expect(judgeRunStatus([...earlier, ...run])).toBe("completed");
+    expect(judgeRunStatus([...run, ...earlier])).toBe("aborted");
   });
 });

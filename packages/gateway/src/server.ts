@@ -28,7 +28,7 @@ import { buildSnapshot, executeCodexRequest } from "@vepando/switchyard-catalog"
 import {
   createOpenRouterCompletion,
   createOpenRouterDecision,
-  OPENROUTER_JEV_LATEST,
+  defaultDecisionModel,
 } from "@vepando/switchyard-provider-openrouter";
 import {
   estimateContextTokens,
@@ -50,6 +50,8 @@ export interface GatewayOptions
   apiKey?: string;
   /** Pin only the chat-model fallback used when Jev cannot classify. */
   classifierModel?: string;
+  /** OpenRouter Decisions model that classifies tasks; also SWITCHYARD_DECISION_MODEL. */
+  decisionModel?: string;
   /** Compatible OpenRouter Decisions endpoint override. */
   decisionsBaseUrl?: string;
   /** Inject the decision transport for tests or embedding. */
@@ -151,7 +153,7 @@ export async function createGateway(opts: GatewayOptions = {}): Promise<Gateway>
     escalation === "never" || !decide
       ? keyword
       : new DecisionClassifier({
-          model: OPENROUTER_JEV_LATEST,
+          model: opts.decisionModel ?? defaultDecisionModel(),
           decide,
           fallback: { classify: (task) => chatFallback.classify(task) },
           escalation,
